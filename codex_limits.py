@@ -55,9 +55,13 @@ def desktop_executable():
     return None
 
 
-def read_live():
+def find_codex():
     executable = shutil.which("codex.exe" if os.name == "nt" else "codex")
-    executable = executable or desktop_executable()
+    return executable or desktop_executable()
+
+
+def read_live():
+    executable = find_codex()
     if not executable:
         raise RuntimeError("Codex executable not found")
 

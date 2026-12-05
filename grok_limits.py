@@ -14,6 +14,26 @@ class GrokQuota:
     resets_at: float | None
     period: str
     shared_weekly: bool
+    starts_at: float | None = None
+
+
+def parse_timestamp(value, *, milliseconds=False):
+    try:
+        if milliseconds:
+            if type(value) not in (str, int):
+                return None
+            timestamp = int(value) / 1000
+            datetime.fromtimestamp(timestamp)
+        else:
+            if not isinstance(value, str):
+                return None
+            date = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            if date.tzinfo is None:
+                return None
+            timestamp = date.timestamp()
+        return timestamp if timestamp > 0 else None
+    except (ValueError, OverflowError, OSError):
+        return None
 
 
 def parse_quota(result):
@@ -28,15 +48,8 @@ def parse_quota(result):
         "USAGE_PERIOD_TYPE_MONTHLY": "Monthly",
     }.get(period.get("type"), "Monthly" if not period and config.get("billingPeriodEnd")
           else "Allowance")
-    end = period.get("end") or config.get("billingPeriodEnd")
-    reset = None
-    if isinstance(end, str):
-        try:
-            end_time = datetime.fromisoformat(end.replace("Z", "+00:00"))
-            if end_time.tzinfo is not None:
-                reset = end_time.timestamp()
-        except (ValueError, OverflowError, OSError):
-            pass
+    reset = parse_timestamp(period.get("end") or config.get("billingPeriodEnd"))
+    start = parse_timestamp(period.get("start") or config.get("billingPeriodStart"))
 
     percent = config.get("creditUsagePercent")
     if type(percent) not in (int, float) or not math.isfinite(percent):
@@ -54,7 +67,7 @@ def parse_quota(result):
     if percent is not None:
         percent = min(100, max(0, percent))
     return GrokQuota(percent, reset, cadence,
-                     cadence == "Weekly" and config.get("isUnifiedBillingUser") is True)
+                     cadence == "Weekly" and config.get("isUnifiedBillingUser") is True, start)
 
 
 def find_grok_cli():
