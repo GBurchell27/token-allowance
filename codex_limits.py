@@ -82,16 +82,28 @@ def read_live():
 @lru_cache(maxsize=32)
 def read_session_tail(path, _modified, size):
     start = max(0, size - 1024 * 1024)
+    offset = max(0, start - 1)
     with path.open("rb") as stream:
-        if start:
-            stream.seek(start - 1)
-            stream.readline()
-        lines = stream.read().splitlines()
-    for line in reversed(lines):
-        if b'"token_count"' not in line or b'"rate_limits"' not in line:
+        stream.seek(offset)
+        tail = stream.read(size - offset)
+    first = 0
+    if start:
+        boundary = tail.find(b"\n")
+        if boundary < 0:
+            return None
+        first = boundary + 1
+
+    # Find candidate lines without copying the rest of the log into a list.
+    end = len(tail)
+    while (marker := tail.rfind(b'"token_count"', first, end)) >= 0:
+        line_start = max(first, tail.rfind(b"\n", first, marker) + 1)
+        newline = tail.find(b"\n", marker, end)
+        line_end = end if newline < 0 else newline
+        end = line_start
+        if tail.find(b'"rate_limits"', line_start, line_end) < 0:
             continue
         try:
-            event = json.loads(line)
+            event = json.loads(tail[line_start:line_end])
             payload = event.get("payload")
             if event.get("type") != "event_msg" or payload.get("type") != "token_count":
                 continue

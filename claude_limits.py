@@ -1,8 +1,5 @@
-import argparse
 import json
 import os
-import sys
-import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
@@ -44,6 +41,8 @@ def parse_windows(data):
 
 
 def write_snapshot(limits, cache_file):
+    import tempfile
+
     data = {
         "captured_at": time.time(),
         "rate_limits": {
@@ -86,6 +85,9 @@ def read_claude_snapshot(cache_file=CACHE_FILE):
 
 
 def main():
+    import argparse
+    import sys
+
     parser = argparse.ArgumentParser(description="Read quota data from a Claude Code status line.")
     parser.add_argument("--passthrough", action="store_true",
                         help="Forward the input to an existing status line command.")

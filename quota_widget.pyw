@@ -2,23 +2,21 @@ import calendar
 import json
 import math
 import queue
-import sqlite3
 import sys
 import threading
 import time
 import tkinter as tk
 from datetime import datetime, time as clock_time, timedelta
 from pathlib import Path
-from tkinter import filedialog, messagebox, scrolledtext, ttk
+from tkinter import ttk
 from typing import NamedTuple
 
 from claude_limits import read_claude_snapshot
 from codex_limits import fetch_snapshot
-from cursor_limits import CursorQuotas, fetch_cursor_quotas
 from grok_limits import fetch_grok_quota
+from maintenance_prompts import MAINTENANCE_PROMPTS
 from quota_alerts import DAY, halfway_due, record_notice, reset_due
 from quota_data import WINDOWS
-from repo_review import repository_root, review_repository
 from windows_instance import primary_window
 
 
@@ -41,7 +39,9 @@ WINDOW_TITLE = "AI Quota Meter"
 class QuotaRow(NamedTuple):
     caption: tk.Label
     remaining: tk.Label
-    detail: tk.Label
+    detail: tk.Frame
+    usage: tk.Label
+    reset: tk.Label
     bar: tk.Canvas
     badge: tk.Label
 
@@ -65,6 +65,17 @@ def load_settings():
         except (AttributeError, ValueError):
             continue
     return times, settings
+
+
+def save_settings(updates):
+    _, settings = load_settings()
+    settings.update(updates)
+    temporary = SETTINGS_FILE.with_name(f".{SETTINGS_FILE.stem}.tmp")
+    try:
+        temporary.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+        temporary.replace(SETTINGS_FILE)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def scheduled_reset(now, reset_time, *, weekday=None, monthday=None):
@@ -98,6 +109,12 @@ def date_label(value):
     return f"{value:%a} {value.day} {value:%b}"
 
 
+def reset_label(reset, now):
+    days = (reset.date() - now.date()).days
+    day = {0: "today", 1: "tomorrow"}.get(days, date_label(reset))
+    return f"Resets {day} at {reset:%H:%M}"
+
+
 def format_percent(value):
     return f"{value:.1f}".rstrip("0").rstrip(".") + "%"
 
@@ -120,18 +137,24 @@ class QuotaWidget:
         self.checking_grok = False
         self.next_grok_refresh = None
         self.grok_checked_at = 0
+        self.last_checked_at = None
         self.claude_snapshot = None
         self.next_claude_read = 0
         self.settings_dialog = None
         self.pacing_notice = None
         self.shown_notices = set()
         self.review_results = queue.Queue()
-        self.review_running = False
+        self.active_review = None
         self.review_dialog = None
+        self.work_dialog = None
         self.times, settings = load_settings()
+        self.github_token = ""
+        pins = settings.get("github_pins")
+        self.github_pins = {name.casefold() for name in pins if isinstance(name, str)} if isinstance(pins, list) else set()
         self.shared_grok_plan = settings.get("shared_grok_plan") is True
         self.use_cursor_login = settings.get("use_cursor_login") is True
         self.quota_alerts = settings.get("quota_alerts", settings.get("weekly_alerts", True)) is True
+        self.always_on_top = settings.get("always_on_top", True) is True
         default_repo = Path(__file__).resolve().parent
         saved_repo = settings.get("review_repo")
         self.review_repo = default_repo if (default_repo / ".git").exists() else None
@@ -142,16 +165,22 @@ class QuotaWidget:
         root.configure(bg=BACKGROUND)
         root.resizable(False, False)
         root.minsize(360, 1)
-        root.attributes("-topmost", True)
+        root.attributes("-topmost", self.always_on_top)
 
         body = tk.Frame(root, bg=BACKGROUND, padx=14, pady=12)
         body.pack(fill="both", expand=True)
         header = tk.Frame(body, bg=BACKGROUND)
         header.pack(fill="x", pady=(0, 10))
-        label(header, "Quota resets", size=16, bold=True, bg=BACKGROUND).pack(side="left")
-        ttk.Button(header, text="Settings", command=self.open_settings).pack(side="right")
-        self.refresh_button = ttk.Button(header, text="Refresh", command=self.refresh)
-        self.refresh_button.pack(side="right", padx=(12, 6))
+        heading = tk.Frame(header, bg=BACKGROUND)
+        heading.pack(side="left")
+        label(heading, "Quota resets", size=16, bold=True, bg=BACKGROUND).pack(anchor="w")
+        self.last_sync = label(heading, "Checking usage…", size=9, color=MUTED, bg=BACKGROUND)
+        self.last_sync.pack(anchor="w")
+        ttk.Style(root).configure("Settings.TButton", font=("Segoe UI Symbol", 12), padding=(6, 1))
+        ttk.Button(header, text="⚙", width=3, style="Settings.TButton",
+                   command=self.open_settings).pack(side="right", anchor="n")
+        self.refresh_button = ttk.Button(header, text="Refresh", width=10, command=self.refresh)
+        self.refresh_button.pack(side="right", anchor="n", padx=(8, 6))
 
         codex, self.codex_source = self.make_card(body, "Codex", TEAL)
         self.windows = {
@@ -172,23 +201,33 @@ class QuotaWidget:
 
         self.footer = tk.Frame(body, bg=BACKGROUND)
         self.footer.pack(fill="x")
-        self.last_sync = label(self.footer, size=9, color=MUTED, bg=BACKGROUND)
-        self.last_sync.pack(side="left")
-        pinned = tk.BooleanVar(value=True)
-        tk.Checkbutton(self.footer, text="Always on top", variable=pinned,
-                       command=lambda: root.attributes("-topmost", pinned.get()),
-                       bg=BACKGROUND, fg=MUTED, selectcolor=SURFACE,
-                       activebackground=BACKGROUND, activeforeground=TEXT,
-                       highlightthickness=0, font=("Segoe UI", 9)).pack(side="right")
-        self.review_button = ttk.Button(self.footer, text="Review repo" if self.review_repo else "Choose repo",
-                                       command=self.start_repo_review)
-        self.review_button.pack(side="right", padx=(8, 6))
+        status = label(self.footer, size=9, color=MUTED, bg=BACKGROUND)
+        ttk.Button(self.footer, text="Find work", command=self.open_work_picker).pack(side="left", padx=(0, 6))
+        self.make_prompt_menu(self.footer, status).pack(side="left")
+        status.pack(side="left", padx=(8, 0))
 
         root.update_idletasks()
         width = max(360, root.winfo_reqwidth())
         root.geometry(f"+{max(0, root.winfo_screenwidth() - width - 34)}+54")
         self.refresh()
         self.tick()
+
+    def make_prompt_menu(self, parent, status):
+        button = ttk.Menubutton(parent, text="Maintenance prompts")
+        menu = tk.Menu(button, tearoff=False)
+        for title, prompt in MAINTENANCE_PROMPTS:
+            menu.add_command(label=title, command=lambda prompt=prompt: self.copy_prompt(prompt, status))
+        button.configure(menu=menu)
+        return button
+
+    def copy_prompt(self, prompt, status):
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(prompt)
+        except tk.TclError:
+            status.configure(text="Clipboard unavailable")
+        else:
+            status.configure(text="Prompt copied")
 
     def make_card(self, parent, title, accent, source=""):
         card = tk.Frame(parent, bg=SURFACE, padx=12, pady=8)
@@ -212,10 +251,13 @@ class QuotaWidget:
         bar = tk.Canvas(parent, height=3, bg=TRACK, highlightthickness=0)
         if show_bar:
             bar.pack(fill="x", pady=(3, 0))
-        detail = label(parent, size=9, color=MUTED)
-        detail.pack(fill="x", anchor="w")
-        detail.configure(anchor="w")
-        return QuotaRow(caption, remaining, detail, bar, badge)
+        detail = tk.Frame(parent, bg=SURFACE)
+        detail.pack(fill="x")
+        usage = label(detail, size=9, color=MUTED)
+        usage.pack(side="left")
+        reset = label(detail, size=9, color=MUTED)
+        reset.pack(side="right")
+        return QuotaRow(caption, remaining, detail, usage, reset, bar, badge)
 
     def refresh(self):
         self.refresh_codex()
@@ -229,7 +271,6 @@ class QuotaWidget:
             self.root.after_cancel(self.next_refresh)
             self.next_refresh = None
         self.refreshing = True
-        self.refresh_button.state(["disabled"])
         threading.Thread(target=self.fetch, daemon=True).start()
 
     def refresh_grok(self):
@@ -245,6 +286,8 @@ class QuotaWidget:
     def fetch_grok(self, use_cursor, shared_plan):
         cursor = None
         if use_cursor:
+            from cursor_limits import CursorQuotas, fetch_cursor_quotas
+
             try:
                 cursor = fetch_cursor_quotas()
             except (OSError, ValueError, TypeError, OverflowError):
@@ -279,7 +322,7 @@ class QuotaWidget:
             else:
                 snapshot = None
             self.refreshing = False
-            self.refresh_button.state(["!disabled"])
+            self.last_checked_at = time.time()
             self.next_refresh = self.root.after(
                 REFRESH_MS if snapshot and snapshot.source == "Live" else 30_000, self.refresh_codex)
             self.codex_source.configure(text=(
@@ -296,6 +339,7 @@ class QuotaWidget:
             if (use_cursor, shared_plan) == (self.use_cursor_login, self.shared_grok_plan):
                 self.cursor_quotas, self.grok_quota = cursor, quota
                 self.grok_checked_at = time.time()
+                self.last_checked_at = self.grok_checked_at
                 self.next_grok_refresh = self.root.after(REFRESH_MS, self.refresh_grok)
             else:
                 self.refresh_grok()
@@ -304,12 +348,7 @@ class QuotaWidget:
         now = datetime.fromtimestamp(timestamp)
         if self.refreshing and self.snapshot is None:
             self.codex_source.configure(text="Connecting…")
-        if self.snapshot is None:
-            self.last_sync.configure(text="Checking Codex…" if self.refreshing else "No Codex data")
-        else:
-            checked = datetime.fromtimestamp(self.snapshot.timestamp)
-            when = f"{checked:%H:%M}" if checked.date() == now.date() else date_label(checked)
-            self.last_sync.configure(text=f"Codex data · {when}")
+        self.render_refresh_status(now)
 
         for duration, widgets in self.windows.items():
             window = self.snapshot.limits.get(duration) if self.snapshot else None
@@ -320,6 +359,15 @@ class QuotaWidget:
         self.check_quota_alerts(timestamp)
         self.show_review_result()
         self.root.after(500, self.tick)
+
+    def render_refresh_status(self, now):
+        busy = self.refreshing or self.checking_grok
+        self.refresh_button.state(["disabled" if busy else "!disabled"])
+        self.refresh_button.configure(text="Checking…" if busy else "Refresh")
+        if self.last_checked_at is not None:
+            checked = datetime.fromtimestamp(self.last_checked_at)
+            day = "" if checked.date() == now.date() else f" {date_label(checked)}"
+            self.last_sync.configure(text=f"Last checked{day} at {checked:%H:%M}")
 
     def render_claude(self, now, timestamp):
         if time.monotonic() >= self.next_claude_read:
@@ -391,6 +439,8 @@ class QuotaWidget:
             if key in self.shown_notices:
                 continue
             self.shown_notices.add(key)
+            import sqlite3
+
             try:
                 if not record_notice(pool, quota.resets_at, stage, timestamp):
                     continue
@@ -417,56 +467,87 @@ class QuotaWidget:
             remaining = countdown(quota.resets_at - timestamp)
             usage = f"{format_percent(quota.used_percent)} used · {format_percent(left)} left"
             label(content, f"{usage} · Resets in {remaining}").pack(anchor="w")
-        suggestion = label(content, "Try checking docs against the code, drafting a cleanup list, "
-                           "or proposing regression tests.", size=9, color=MUTED)
-        suggestion.configure(wraplength=330, justify="left")
-        suggestion.pack(anchor="w", pady=(8, 8))
+        status = label(content, "Browse GitHub work or copy a project prompt.", size=9, color=MUTED)
+        status.pack(anchor="w", pady=(8, 8))
         controls = tk.Frame(content, bg=SURFACE)
         controls.pack(fill="x")
         ttk.Button(controls, text="Dismiss", command=popup.destroy).pack(side="right")
+
+        def find_work():
+            popup.destroy()
+            self.open_work_picker()
+
+        ttk.Button(controls, text="Find work", command=find_work).pack(side="left", padx=(0, 6))
+        self.make_prompt_menu(controls, status).pack(side="left")
         if any(name.startswith("Codex") for name, _, _ in notices):
             ttk.Button(controls, text="Review repo with Codex",
-                       command=self.start_repo_review).pack(side="left")
+                       command=self.start_repo_review).pack(side="left", padx=6)
         popup.bind("<Escape>", lambda event: popup.destroy())
         popup.update_idletasks()
         x = max(0, popup.winfo_screenwidth() - popup.winfo_reqwidth() - 34)
         popup.geometry(f"+{x}+54")
         self.root.bell()
 
-    def start_repo_review(self):
-        if self.review_running:
+    def open_work_picker(self):
+        if self.work_dialog and self.work_dialog.winfo_exists():
+            self.work_dialog.deiconify()
+            self.work_dialog.lift()
             return
-        if self.review_repo is None:
+
+        from github_work_dialog import GitHubWorkDialog
+
+        self.work_dialog = GitHubWorkDialog(self)
+
+    def save_github_pins(self, pins):
+        save_settings({"github_pins": sorted(pins)})
+        self.github_pins = pins
+
+    def start_repo_review(self):
+        if self.review_repo is None and self.active_review is None:
             self.open_settings()
             return
-        self.review_running = True
-        self.review_button.state(["disabled"])
-        self.review_button.configure(text="Reviewing…")
-        repo = self.review_repo
+        from repo_review import review_repository
+
+        name = self.review_repo.name if self.review_repo else ""
+        self.start_review(
+            f"Codex repo review · {name}", "Reviewing tracked documentation and project setup files…",
+            review_repository, self.review_repo,
+        )
+
+    def start_review(self, title, loading, review, *args):
+        if self.active_review is not None:
+            if self.review_dialog and self.review_dialog.winfo_exists():
+                self.review_dialog.deiconify()
+                self.review_dialog.lift()
+            else:
+                self.open_review_report(self.active_review, "Codex is still working…")
+            return
+        self.active_review = title
         if self.pacing_notice and self.pacing_notice.winfo_exists():
             self.pacing_notice.destroy()
-        self.open_review_report(repo, "Reviewing tracked documentation and project setup files…")
-        threading.Thread(target=self.fetch_repo_review, args=(repo,), daemon=True).start()
+        self.open_review_report(title, loading)
+        threading.Thread(target=self.fetch_review, args=(title, review, args), daemon=True).start()
 
-    def fetch_repo_review(self, repo):
+    def fetch_review(self, title, review, args):
         try:
-            text = review_repository(repo)
+            text = review(*args)
         except RuntimeError as error:
             text = str(error)
         except (OSError, ValueError):
-            text = "Could not read the selected repository. Check the folder in Settings."
-        self.review_results.put((repo, text))
+            text = "Could not load the review context. Check the selected repo and try again."
+        self.review_results.put((title, text))
 
-    def open_review_report(self, repo, text):
+    def open_review_report(self, title, text):
+        from tkinter.scrolledtext import ScrolledText
+
         if self.review_dialog and self.review_dialog.winfo_exists():
             self.review_dialog.destroy()
         dialog = tk.Toplevel(self.root)
         self.review_dialog = dialog
-        dialog.title(f"Codex repo review · {repo.name}")
+        dialog.title(title)
         frame = ttk.Frame(dialog, padding=12)
         frame.pack(fill="both", expand=True)
-        self.review_text = scrolledtext.ScrolledText(frame, wrap="word", width=67, height=19,
-                                                     font=("Segoe UI", 10))
+        self.review_text = ScrolledText(frame, wrap="word", width=67, height=19, font=("Segoe UI", 10))
         self.review_text.pack(fill="both", expand=True)
         self.set_review_text(text)
         ttk.Button(frame, text="Close", command=dialog.destroy).pack(anchor="e", pady=(8, 0))
@@ -480,16 +561,14 @@ class QuotaWidget:
 
     def show_review_result(self):
         try:
-            repo, text = self.review_results.get_nowait()
+            title, text = self.review_results.get_nowait()
         except queue.Empty:
             return
-        self.review_running = False
-        self.review_button.state(["!disabled"])
-        self.review_button.configure(text="Review repo" if self.review_repo else "Choose repo")
+        self.active_review = None
         if self.review_dialog and self.review_dialog.winfo_exists():
             self.set_review_text(text)
         else:
-            self.open_review_report(repo, text)
+            self.open_review_report(title, text)
 
     def render_grok_cards(self, now, timestamp):
         (bot, bot_source), (build, build_source) = self.grok_readings()
@@ -516,11 +595,9 @@ class QuotaWidget:
 
     def render_grok_quota(self, widgets, quota, timestamp):
         widgets.caption.configure(text="Shared weekly" if self.shared_grok_plan else quota.period)
-        self.render_window(widgets, quota, timestamp, live_bar_only=True,
-                           show_remaining=quota.period == "Weekly")
+        self.render_window(widgets, quota, timestamp, live_bar_only=True)
 
-    def render_window(self, widgets, window, timestamp, *, pending=False,
-                      live_bar_only=False, show_remaining=False):
+    def render_window(self, widgets, window, timestamp, *, pending=False, live_bar_only=False):
         remaining, detail, bar = widgets.remaining, widgets.detail, widgets.bar
         bar.delete("usage")
         expired = window is not None and window.resets_at is not None and window.resets_at <= timestamp
@@ -532,11 +609,13 @@ class QuotaWidget:
                 bar.pack(fill="x", pady=(3, 0), before=detail)
         if window is None:
             remaining.configure(text="—")
-            detail.configure(text=" " if pending else "No window reported")
+            widgets.usage.configure(text="")
+            widgets.reset.configure(text="" if pending else "No window reported")
             return
         if expired:
             remaining.configure(text="—")
-            detail.configure(text="Waiting for next window")
+            widgets.usage.configure(text="")
+            widgets.reset.configure(text="Waiting for next window")
             return
 
         if percent:
@@ -544,30 +623,28 @@ class QuotaWidget:
             bar.create_rectangle(0, 0, bar.winfo_width() * percent / 100, 3,
                                  width=0, fill=color, tags="usage")
         reset = datetime.fromtimestamp(window.resets_at) if window.resets_at else None
-        remaining.configure(text=countdown(window.resets_at - timestamp) if reset else "—")
-        parts = []
-        if percent is not None:
-            percent_text = format_percent(percent) if live_bar_only else f"{percent:g}%"
-            parts.append(f"{percent_text} used")
-            if show_remaining:
-                parts.append(f"{format_percent(100 - percent)} left")
-        parts.append(f"{date_label(reset)} · {reset:%H:%M}" if reset else "No reset time reported")
-        detail.configure(text="   ·   ".join(parts))
+        remaining.configure(text=f"{countdown(window.resets_at - timestamp)} left" if reset else "—")
+        widgets.usage.configure(text=f"{format_percent(percent)} used" if percent is not None else "")
+        widgets.reset.configure(text=reset_label(reset, datetime.fromtimestamp(timestamp))
+                                if reset else "No reset time reported")
 
     def render_schedule(self, widgets, rule, reset, reset_time, now, timestamp):
-        caption, remaining, detail, bar = widgets.caption, widgets.remaining, widgets.detail, widgets.bar
+        caption, remaining, bar = widgets.caption, widgets.remaining, widgets.bar
         bar.delete("usage")
         bar.pack_forget()
         caption.configure(text=rule)
+        widgets.usage.configure(text="")
         if reset_time is None:
             days = (reset.date() - now.date()).days
             remaining.configure(text={0: "Today", 1: "Tomorrow"}.get(days, f"In {days} days"))
-            detail.configure(text=f"{date_label(reset)} · Time unset")
+            widgets.reset.configure(text=f"{date_label(reset)} · Time unset")
         else:
-            remaining.configure(text=countdown(reset.timestamp() - timestamp))
-            detail.configure(text=f"{date_label(reset)} · {reset:%H:%M}")
+            remaining.configure(text=f"{countdown(reset.timestamp() - timestamp)} left")
+            widgets.reset.configure(text=reset_label(reset, now))
 
     def open_settings(self):
+        from tkinter import messagebox
+
         if self.settings_dialog and self.settings_dialog.winfo_exists():
             self.settings_dialog.lift()
             return
@@ -600,63 +677,86 @@ class QuotaWidget:
         quota_alerts = tk.BooleanVar(value=self.quota_alerts)
         ttk.Checkbutton(form, text="Show quota reminders",
                         variable=quota_alerts).grid(row=5, columnspan=2, sticky="w")
+        pinned = tk.BooleanVar(value=self.always_on_top)
+        ttk.Checkbutton(form, text="Always on top",
+                        variable=pinned).grid(row=6, columnspan=2, sticky="w")
 
-        ttk.Label(form, text="Maintenance repo").grid(row=6, column=0, sticky="w", pady=(12, 4))
+        ttk.Label(form, text="Maintenance repo").grid(row=7, column=0, sticky="w", pady=(12, 4))
         repo_field = ttk.Frame(form)
-        repo_field.grid(row=7, columnspan=2, sticky="ew")
+        repo_field.grid(row=8, columnspan=2, sticky="ew")
         repo_path = tk.StringVar(value=str(self.review_repo) if self.review_repo else "")
         ttk.Entry(repo_field, textvariable=repo_path).pack(side="left", fill="x", expand=True)
 
         def browse_repo():
+            from tkinter import filedialog
+
             folder = filedialog.askdirectory(parent=dialog, title="Choose a local Git repository")
             if folder:
                 repo_path.set(folder)
 
         ttk.Button(repo_field, text="Browse…", command=browse_repo).pack(side="right", padx=(6, 0))
 
-        def save():
+        def save(*, run_review=False):
             try:
                 times = {service: parse_time(entry.get()) for service, entry in fields.items()}
             except ValueError:
                 messagebox.showerror("Invalid reset time", "Enter a local time such as 18:30.",
                                      parent=dialog)
                 return
-            repo = None
-            if repo_path.get().strip():
+            saved_path = str(self.review_repo) if self.review_repo else ""
+            selected_path = repo_path.get().strip()
+            repo = self.review_repo if selected_path == saved_path else None
+            if selected_path and repo is None:
+                from repo_review import repository_root
+
                 try:
-                    repo = repository_root(Path(repo_path.get().strip()).expanduser())
+                    repo = repository_root(Path(selected_path).expanduser())
                 except (RuntimeError, OSError, ValueError):
                     messagebox.showerror("Repository unavailable", "Choose a readable local Git repository.",
                                          parent=dialog)
                     return
+            if run_review and repo is None:
+                messagebox.showinfo("Choose a repo", "Choose a local Git repository to review.",
+                                    parent=dialog)
+                return
             payload = {service: value.strftime("%H:%M") if value else ""
                        for service, value in times.items()}
             payload["shared_grok_plan"] = shared_plan.get()
             payload["use_cursor_login"] = use_cursor_login.get()
             payload["quota_alerts"] = quota_alerts.get()
+            payload["always_on_top"] = pinned.get()
             payload["review_repo"] = str(repo) if repo else ""
             try:
-                SETTINGS_FILE.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+                save_settings(payload)
             except OSError:
                 messagebox.showerror("Settings unavailable", "Could not save your settings.",
                                      parent=dialog)
                 return
+            grok_changed = (
+                self.shared_grok_plan != shared_plan.get() or self.use_cursor_login != use_cursor_login.get()
+            )
             self.times = times
             self.shared_grok_plan = shared_plan.get()
             self.use_cursor_login = use_cursor_login.get()
             self.quota_alerts = quota_alerts.get()
+            self.always_on_top = pinned.get()
+            self.root.attributes("-topmost", self.always_on_top)
             self.review_repo = repo
-            if not self.review_running:
-                self.review_button.configure(text="Review repo" if repo else "Choose repo")
-            self.cursor_quotas = None
-            self.grok_quota = None
             if not self.quota_alerts and self.pacing_notice and self.pacing_notice.winfo_exists():
                 self.pacing_notice.destroy()
                 self.pacing_notice = None
-            self.refresh_grok()
+            if grok_changed:
+                self.cursor_quotas = None
+                self.grok_quota = None
+                self.refresh_grok()
             dialog.destroy()
+            if run_review:
+                self.start_repo_review()
 
-        ttk.Button(form, text="Save", command=save).grid(row=8, column=1, sticky="e", pady=(12, 0))
+        actions = ttk.Frame(form)
+        actions.grid(row=9, columnspan=2, sticky="ew", pady=(12, 0))
+        ttk.Button(actions, text="Review repo", command=lambda: save(run_review=True)).pack(side="left")
+        ttk.Button(actions, text="Save", command=save).pack(side="right")
         dialog.bind("<Return>", lambda event: save())
         dialog.bind("<Escape>", lambda event: dialog.destroy())
         dialog.grab_set()

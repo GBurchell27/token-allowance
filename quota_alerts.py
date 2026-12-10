@@ -1,5 +1,4 @@
 import os
-import sqlite3
 from contextlib import closing
 from pathlib import Path
 
@@ -30,6 +29,8 @@ def halfway_due(quota, now):
 
 
 def record_notice(pool, reset, stage, now, history_file=HISTORY_FILE):
+    import sqlite3
+
     history_file.parent.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(history_file, timeout=1)) as db, db:
         db.execute("""CREATE TABLE IF NOT EXISTS notices (
