@@ -1,22 +1,22 @@
-import calendar
-import json
-import math
 import queue
+import shutil
 import sys
 import threading
 import time
 import tkinter as tk
-from datetime import datetime, time as clock_time, timedelta
+from datetime import datetime
 from pathlib import Path
 from tkinter import ttk
 from typing import NamedTuple
 
-from claude_limits import read_claude_snapshot
+from claude_limits import fetch_claude_reading, read_claude_snapshot, reading_from_snapshot
 from codex_limits import fetch_snapshot
 from grok_limits import fetch_grok_quota
 from maintenance_prompts import MAINTENANCE_PROMPTS
 from quota_alerts import DAY, halfway_due, record_notice, reset_due
 from quota_data import WINDOWS
+from quota_format import countdown, date_label, format_percent, reset_label, scheduled_reset
+from quota_settings import load_settings, save_settings
 from windows_instance import primary_window
 
 
@@ -30,8 +30,8 @@ BLUE = "#9dcaff"
 AMBER = "#f4bd82"
 CLAUDE_ACCENT = "#f3a790"
 TRACK = "#303946"
-SETTINGS_FILE = Path(__file__).with_name("reset-times.json")
 REFRESH_MS = 5 * 60 * 1000
+CLAUDE_RETRY_MS = 60 * 1000
 ALERT_MAX_AGE = 2 * REFRESH_MS / 1000
 WINDOW_TITLE = "AI Quota Meter"
 
@@ -46,77 +46,26 @@ class QuotaRow(NamedTuple):
     badge: tk.Label
 
 
-def parse_time(value):
-    value = value.strip()
-    return datetime.strptime(value, "%H:%M").time() if value else None
+def hide_quota_row(widgets):
+    for part in (widgets.caption.master, widgets.bar, widgets.detail):
+        if part.winfo_manager():
+            part.pack_forget()
 
 
-def load_settings():
-    try:
-        settings = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}, {}
-    if not isinstance(settings, dict):
-        return {}, {}
-    times = {}
-    for service in ("grok", "cursor"):
-        try:
-            times[service] = parse_time(settings.get(service, ""))
-        except (AttributeError, ValueError):
-            continue
-    return times, settings
+def show_quota_row(widgets):
+    widgets.caption.master.pack(fill="x", pady=(6, 0))
+    widgets.bar.pack(fill="x", pady=(3, 0))
+    widgets.detail.pack(fill="x")
 
 
-def save_settings(updates):
-    _, settings = load_settings()
-    settings.update(updates)
-    temporary = SETTINGS_FILE.with_name(f".{SETTINGS_FILE.stem}.tmp")
-    try:
-        temporary.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
-        temporary.replace(SETTINGS_FILE)
-    finally:
-        temporary.unlink(missing_ok=True)
-
-
-def scheduled_reset(now, reset_time, *, weekday=None, monthday=None):
-    today = now.date()
-    if weekday is not None:
-        day = today + timedelta(days=(weekday - today.weekday()) % 7)
-        if day == today and reset_time is not None and now.time() >= reset_time:
-            day += timedelta(days=7)
-    else:
-        year, month = today.year, today.month
-        day = today.replace(day=min(monthday, calendar.monthrange(year, month)[1]))
-        if day < today or (day == today and reset_time is not None and now.time() >= reset_time):
-            year, month = (year + 1, 1) if month == 12 else (year, month + 1)
-            day = today.replace(year=year, month=month,
-                                day=min(monthday, calendar.monthrange(year, month)[1]))
-    return datetime.combine(day, reset_time or clock_time())
-
-
-def countdown(seconds):
-    minutes = max(1, math.ceil(seconds / 60))
-    days, minutes = divmod(minutes, 24 * 60)
-    hours, minutes = divmod(minutes, 60)
-    if seconds < 60:
-        return "<1m"
-    if days:
-        return f"{days}d {hours}h"
-    return f"{hours}h {minutes:02}m" if hours else f"{minutes}m"
-
-
-def date_label(value):
-    return f"{value:%a} {value.day} {value:%b}"
-
-
-def reset_label(reset, now):
-    days = (reset.date() - now.date()).days
-    day = {0: "today", 1: "tomorrow"}.get(days, date_label(reset))
-    return f"Resets {day} at {reset:%H:%M}"
-
-
-def format_percent(value):
-    return f"{value:.1f}".rstrip("0").rstrip(".") + "%"
+def claude_source_text(status, reading, checking, now):
+    if reading is None or not reading.windows:
+        return "Connecting…" if checking else status
+    if status == "Saved" and reading.captured_at:
+        checked = datetime.fromtimestamp(reading.captured_at)
+        when = f"{checked:%H:%M}" if checked.date() == now.date() else date_label(checked)
+        return f"Updated {when}"
+    return "Live" if status == "Live" else (status or "Live")
 
 
 def label(parent, text="", *, size=10, color=TEXT, bold=False, bg=SURFACE):
@@ -138,8 +87,14 @@ class QuotaWidget:
         self.next_grok_refresh = None
         self.grok_checked_at = 0
         self.last_checked_at = None
-        self.claude_snapshot = None
+        self.claude_installed = shutil.which("claude") is not None
+        self.claude_reading = None
+        self.claude_status = "Connecting…" if self.claude_installed else ""
+        self.claude_results = queue.Queue()
+        self.checking_claude = False
+        self.next_claude_refresh = None
         self.next_claude_read = 0
+        self.claude_signature = None
         self.settings_dialog = None
         self.pacing_notice = None
         self.shown_notices = set()
@@ -192,12 +147,13 @@ class QuotaWidget:
         self.grok_card = self.make_window(grok, "Every Tuesday", show_bar=False)
         self.build_card = self.make_window(build, "22nd of each month", show_bar=False)
 
-        self.claude_card, self.claude_source = self.make_card(body, "Claude", CLAUDE_ACCENT)
-        self.claude_windows = {
-            WINDOWS[0]: self.make_window(self.claude_card, "5-hour"),
-            WINDOWS[1]: self.make_window(self.claude_card, "Weekly"),
-        }
-        self.claude_card.pack_forget()
+        source = "Connecting…" if self.claude_installed else ""
+        self.claude_card, self.claude_source = self.make_card(body, "Claude", CLAUDE_ACCENT, source)
+        self.claude_rows = [self.make_window(self.claude_card, "") for _ in range(4)]
+        for row in self.claude_rows:
+            hide_quota_row(row)
+        if not self.claude_installed:
+            self.claude_card.pack_forget()
 
         self.footer = tk.Frame(body, bg=BACKGROUND)
         self.footer.pack(fill="x")
@@ -262,6 +218,7 @@ class QuotaWidget:
     def refresh(self):
         self.refresh_codex()
         self.refresh_grok()
+        self.refresh_claude()
         self.next_claude_read = 0
 
     def refresh_codex(self):
@@ -300,6 +257,24 @@ class QuotaWidget:
         except (OSError, ValueError, TypeError, OverflowError):
             pass
         self.grok_results.put((use_cursor, shared_plan, cursor, quota))
+
+    def refresh_claude(self):
+        if self.checking_claude or not self.claude_installed:
+            return
+        if self.next_claude_refresh is not None:
+            self.root.after_cancel(self.next_claude_refresh)
+            self.next_claude_refresh = None
+        self.checking_claude = True
+        threading.Thread(target=self.fetch_claude, daemon=True).start()
+
+    def fetch_claude(self):
+        try:
+            reading = fetch_claude_reading()
+        except (OSError, ValueError):
+            from claude_limits import ClaudeReading
+
+            reading = ClaudeReading((), None, "Usage unavailable")
+        self.claude_results.put(reading)
 
     def fetch(self):
         try:
@@ -344,6 +319,7 @@ class QuotaWidget:
             else:
                 self.refresh_grok()
 
+        self.take_claude_result()
         timestamp = time.time()
         now = datetime.fromtimestamp(timestamp)
         if self.refreshing and self.snapshot is None:
@@ -360,8 +336,21 @@ class QuotaWidget:
         self.show_review_result()
         self.root.after(500, self.tick)
 
+    def take_claude_result(self):
+        try:
+            reading = self.claude_results.get_nowait()
+        except queue.Empty:
+            return
+        self.checking_claude = False
+        if reading.windows or not (self.claude_reading and self.claude_reading.windows):
+            self.claude_reading = reading
+        self.claude_status = reading.status
+        self.last_checked_at = time.time()
+        delay = REFRESH_MS if reading.windows else CLAUDE_RETRY_MS
+        self.next_claude_refresh = self.root.after(delay, self.refresh_claude)
+
     def render_refresh_status(self, now):
-        busy = self.refreshing or self.checking_grok
+        busy = self.refreshing or self.checking_grok or self.checking_claude
         self.refresh_button.state(["disabled" if busy else "!disabled"])
         self.refresh_button.configure(text="Checking…" if busy else "Refresh")
         if self.last_checked_at is not None:
@@ -370,20 +359,44 @@ class QuotaWidget:
             self.last_sync.configure(text=f"Last checked{day} at {checked:%H:%M}")
 
     def render_claude(self, now, timestamp):
-        if time.monotonic() >= self.next_claude_read:
-            self.next_claude_read = time.monotonic() + 2
-            previous = self.claude_snapshot
-            self.claude_snapshot = read_claude_snapshot()
-            if self.claude_snapshot and previous is None:
-                self.claude_card.pack(fill="x", pady=(0, 8), before=self.footer)
-            elif self.claude_snapshot is None and previous:
+        reading = self.current_claude_reading()
+        has_windows = reading is not None and bool(reading.windows)
+        if not self.claude_installed and not has_windows:
+            if self.claude_card.winfo_manager():
                 self.claude_card.pack_forget()
-        if self.claude_snapshot is not None:
-            checked = datetime.fromtimestamp(self.claude_snapshot.timestamp)
-            when = f"{checked:%H:%M}" if checked.date() == now.date() else date_label(checked)
-            self.claude_source.configure(text=f"Updated {when}")
-            for duration, widgets in self.claude_windows.items():
-                self.render_window(widgets, self.claude_snapshot.limits.get(duration), timestamp)
+            return
+        if not self.claude_card.winfo_manager():
+            self.claude_card.pack(fill="x", pady=(0, 8), before=self.footer)
+        self.claude_source.configure(text=claude_source_text(
+            self.claude_status, reading, self.checking_claude, now))
+        windows = reading.windows if has_windows else ()
+        self.render_claude_rows(windows, timestamp)
+
+    def current_claude_reading(self):
+        if time.monotonic() < self.next_claude_read:
+            return self.claude_reading
+        self.next_claude_read = time.monotonic() + 2
+        snapshot = read_claude_snapshot()
+        if snapshot is None:
+            return self.claude_reading
+        saved = reading_from_snapshot(snapshot)
+        current = self.claude_reading
+        if current is None or not current.captured_at or saved.captured_at >= current.captured_at:
+            self.claude_reading = saved
+            self.claude_status = "Saved"
+        return self.claude_reading
+
+    def render_claude_rows(self, windows, timestamp):
+        signature = tuple(window.caption for window in windows)
+        if signature != self.claude_signature:
+            self.claude_signature = signature
+            for row in self.claude_rows:
+                hide_quota_row(row)
+            for row, window in zip(self.claude_rows, windows):
+                row.caption.configure(text=window.caption)
+                show_quota_row(row)
+        for row, window in zip(self.claude_rows, windows):
+            self.render_window(row, window.limit, timestamp)
 
     def grok_readings(self):
         cursor = self.cursor_quotas if self.use_cursor_login else None
@@ -643,124 +656,9 @@ class QuotaWidget:
             widgets.reset.configure(text=reset_label(reset, now))
 
     def open_settings(self):
-        from tkinter import messagebox
+        from settings_dialog import open_quota_settings
 
-        if self.settings_dialog and self.settings_dialog.winfo_exists():
-            self.settings_dialog.lift()
-            return
-        dialog = tk.Toplevel(self.root)
-        self.settings_dialog = dialog
-        dialog.title("Quota Meter Settings")
-        dialog.transient(self.root)
-        dialog.resizable(False, False)
-        form = ttk.Frame(dialog, padding=16)
-        form.pack()
-        ttk.Label(form, text="Local time (24-hour HH:MM). Leave blank for dates only.").grid(
-            row=0, columnspan=2, sticky="w", pady=(0, 12))
-        fields = {}
-        for row, (service, name) in enumerate(
-            (("grok", "Grok Bot · Tuesday"), ("cursor", "Grok Build · 22nd")), start=1
-        ):
-            ttk.Label(form, text=name).grid(row=row, column=0, sticky="w", pady=4)
-            value = self.times.get(service)
-            entry = ttk.Entry(form, width=9)
-            entry.grid(row=row, column=1, sticky="e", padx=(12, 0), pady=4)
-            entry.insert(0, value.strftime("%H:%M") if value else "")
-            fields[service] = entry
-
-        shared_plan = tk.BooleanVar(value=self.shared_grok_plan)
-        ttk.Checkbutton(form, text="Grok Bot and Grok Build share a weekly plan",
-                        variable=shared_plan).grid(row=3, columnspan=2, sticky="w", pady=(8, 0))
-        use_cursor_login = tk.BooleanVar(value=self.use_cursor_login)
-        ttk.Checkbutton(form, text="Read usage with my Grok Build sign-in",
-                        variable=use_cursor_login).grid(row=4, columnspan=2, sticky="w")
-        quota_alerts = tk.BooleanVar(value=self.quota_alerts)
-        ttk.Checkbutton(form, text="Show quota reminders",
-                        variable=quota_alerts).grid(row=5, columnspan=2, sticky="w")
-        pinned = tk.BooleanVar(value=self.always_on_top)
-        ttk.Checkbutton(form, text="Always on top",
-                        variable=pinned).grid(row=6, columnspan=2, sticky="w")
-
-        ttk.Label(form, text="Maintenance repo").grid(row=7, column=0, sticky="w", pady=(12, 4))
-        repo_field = ttk.Frame(form)
-        repo_field.grid(row=8, columnspan=2, sticky="ew")
-        repo_path = tk.StringVar(value=str(self.review_repo) if self.review_repo else "")
-        ttk.Entry(repo_field, textvariable=repo_path).pack(side="left", fill="x", expand=True)
-
-        def browse_repo():
-            from tkinter import filedialog
-
-            folder = filedialog.askdirectory(parent=dialog, title="Choose a local Git repository")
-            if folder:
-                repo_path.set(folder)
-
-        ttk.Button(repo_field, text="Browse…", command=browse_repo).pack(side="right", padx=(6, 0))
-
-        def save(*, run_review=False):
-            try:
-                times = {service: parse_time(entry.get()) for service, entry in fields.items()}
-            except ValueError:
-                messagebox.showerror("Invalid reset time", "Enter a local time such as 18:30.",
-                                     parent=dialog)
-                return
-            saved_path = str(self.review_repo) if self.review_repo else ""
-            selected_path = repo_path.get().strip()
-            repo = self.review_repo if selected_path == saved_path else None
-            if selected_path and repo is None:
-                from repo_review import repository_root
-
-                try:
-                    repo = repository_root(Path(selected_path).expanduser())
-                except (RuntimeError, OSError, ValueError):
-                    messagebox.showerror("Repository unavailable", "Choose a readable local Git repository.",
-                                         parent=dialog)
-                    return
-            if run_review and repo is None:
-                messagebox.showinfo("Choose a repo", "Choose a local Git repository to review.",
-                                    parent=dialog)
-                return
-            payload = {service: value.strftime("%H:%M") if value else ""
-                       for service, value in times.items()}
-            payload["shared_grok_plan"] = shared_plan.get()
-            payload["use_cursor_login"] = use_cursor_login.get()
-            payload["quota_alerts"] = quota_alerts.get()
-            payload["always_on_top"] = pinned.get()
-            payload["review_repo"] = str(repo) if repo else ""
-            try:
-                save_settings(payload)
-            except OSError:
-                messagebox.showerror("Settings unavailable", "Could not save your settings.",
-                                     parent=dialog)
-                return
-            grok_changed = (
-                self.shared_grok_plan != shared_plan.get() or self.use_cursor_login != use_cursor_login.get()
-            )
-            self.times = times
-            self.shared_grok_plan = shared_plan.get()
-            self.use_cursor_login = use_cursor_login.get()
-            self.quota_alerts = quota_alerts.get()
-            self.always_on_top = pinned.get()
-            self.root.attributes("-topmost", self.always_on_top)
-            self.review_repo = repo
-            if not self.quota_alerts and self.pacing_notice and self.pacing_notice.winfo_exists():
-                self.pacing_notice.destroy()
-                self.pacing_notice = None
-            if grok_changed:
-                self.cursor_quotas = None
-                self.grok_quota = None
-                self.refresh_grok()
-            dialog.destroy()
-            if run_review:
-                self.start_repo_review()
-
-        actions = ttk.Frame(form)
-        actions.grid(row=9, columnspan=2, sticky="ew", pady=(12, 0))
-        ttk.Button(actions, text="Review repo", command=lambda: save(run_review=True)).pack(side="left")
-        ttk.Button(actions, text="Save", command=save).pack(side="right")
-        dialog.bind("<Return>", lambda event: save())
-        dialog.bind("<Escape>", lambda event: dialog.destroy())
-        dialog.grab_set()
-        fields["grok"].focus_set()
+        open_quota_settings(self)
 
 
 if __name__ == "__main__":
