@@ -1,6 +1,6 @@
 # AI Quota Meter
 
-Double-click **Launch AI Quota Meter.cmd**, or type `aiquota` in the Windows Run box, to open the widget. **Refresh** checks for updates, and the time under **Quota resets** shows the last completed check. Select the gear in the upper-right corner to change **Always on top** or open the repo review.
+Double-click **Launch AI Quota Meter.cmd**, or type `aiquota` in the Windows Run box, to open the widget. **Refresh** checks for updates, and the time under **Quota resets** shows the last completed check. Select the gear in the upper-right corner to change **Always on top** or open the repo review. Each progress bar includes a vertical tick mark showing how far through the cycle you are (hover any bar for exact pacing). Select **Details** or any provider title to inspect spend & bonus value, the Auto & Grok bucket and model roster, Codex free reset credits, and a link to your spending dashboard.
 
 Minimize the window to keep the timer and refresh checks running, or close it to quit. Opening the launcher again restores the existing window. On Windows, a shortcut to the launcher in your **Startup** folder (`shell:startup`) opens the widget each time you sign in.
 

@@ -7,7 +7,7 @@ from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 
-from quota_data import Limit, Snapshot, WINDOWS
+from quota_data import CodexExtras, Limit, ResetCredit, Snapshot, WINDOWS
 from stdio_rpc import rpc_connection
 
 
@@ -60,6 +60,40 @@ def find_codex():
     return executable or desktop_executable()
 
 
+def parse_reset_credits(result):
+    block = result.get("rateLimitResetCredits") if isinstance(result, dict) else None
+    items = block.get("credits") if isinstance(block, dict) else None
+    if not isinstance(items, list):
+        return ()
+    credits = []
+    for item in items:
+        if not isinstance(item, dict) or item.get("status") != "available":
+            continue
+        title = item.get("title")
+        title = title.strip() if isinstance(title, str) and title.strip() else "Rate limit reset"
+        expires = item.get("expiresAt")
+        expires = float(expires) if type(expires) in (int, float) and expires > 0 else None
+        description = item.get("description")
+        description = description.strip() if isinstance(description, str) else ""
+        credits.append(ResetCredit(title, expires, description))
+    return tuple(credits)
+
+
+def parse_extras(result, bucket):
+    plan = bucket.get("planType")
+    plan = plan.strip() if isinstance(plan, str) and plan.strip() else None
+    credits_obj = bucket.get("credits") if isinstance(bucket.get("credits"), dict) else {}
+    balance = credits_obj.get("balance")
+    balance_text = str(balance).strip() if balance is not None and str(balance).strip() else None
+    return CodexExtras(
+        plan_type=plan,
+        has_credits=credits_obj.get("hasCredits") is True,
+        unlimited_credits=credits_obj.get("unlimited") is True,
+        credit_balance=balance_text,
+        reset_credits=parse_reset_credits(result),
+    )
+
+
 def read_live():
     executable = find_codex()
     if not executable:
@@ -76,7 +110,7 @@ def read_live():
     bucket = buckets.get("codex") or result.get("rateLimits")
     if not isinstance(bucket, dict) or bucket.get("limitId") not in (None, "codex"):
         raise RuntimeError("Codex quota bucket not found")
-    return Snapshot(parse_windows(bucket), time.time(), "Live")
+    return Snapshot(parse_windows(bucket), time.time(), "Live", parse_extras(result, bucket))
 
 
 @lru_cache(maxsize=32)

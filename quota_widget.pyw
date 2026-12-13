@@ -13,9 +13,14 @@ from claude_limits import fetch_claude_reading, read_claude_snapshot, reading_fr
 from codex_limits import fetch_snapshot
 from grok_limits import fetch_grok_quota
 from maintenance_prompts import MAINTENANCE_PROMPTS
-from quota_alerts import DAY, halfway_due, record_notice, reset_due
+from pacing_notice import evaluate_quota_alerts
 from quota_data import WINDOWS
+from quota_details_dialog import HoverTooltip, QuotaDetailsDialog, draw_quota_bar, format_cycle_date
 from quota_format import countdown, date_label, format_percent, reset_label, scheduled_reset
+from quota_pacing import (
+    active_reset_credits, calculate_pace, codex_source_label,
+    format_pace_summary, format_plan_name, quota_starts_at,
+)
 from quota_settings import load_settings, save_settings
 from windows_instance import primary_window
 
@@ -44,6 +49,7 @@ class QuotaRow(NamedTuple):
     reset: tk.Label
     bar: tk.Canvas
     badge: tk.Label
+    tooltip: HoverTooltip
 
 
 def hide_quota_row(widgets):
@@ -102,6 +108,7 @@ class QuotaWidget:
         self.active_review = None
         self.review_dialog = None
         self.work_dialog = None
+        self.details_dialog = None
         self.times, settings = load_settings()
         self.github_token = ""
         pins = settings.get("github_pins")
@@ -138,6 +145,10 @@ class QuotaWidget:
         self.refresh_button.pack(side="right", anchor="n", padx=(8, 6))
 
         codex, self.codex_source = self.make_card(body, "Codex", TEAL)
+        self.codex_reset_pill = label(codex.winfo_children()[0], "", size=8, bold=True, color=TEAL, bg="#1f3130")
+        self.codex_reset_pill.configure(padx=5, cursor="hand2")
+        self.codex_reset_pill.bind("<Button-1>", lambda _event: self.open_details())
+        self.codex_reset_tooltip = HoverTooltip(self.codex_reset_pill)
         self.windows = {
             WINDOWS[0]: self.make_window(codex, "5-hour"),
             WINDOWS[1]: self.make_window(codex, "Weekly"),
@@ -162,6 +173,7 @@ class QuotaWidget:
         status = label(self.footer, size=9, color=MUTED, bg=BACKGROUND)
         ttk.Button(self.footer, text="Find work", command=self.open_work_picker).pack(side="left", padx=(0, 6))
         self.make_prompt_menu(self.footer, status).pack(side="left")
+        ttk.Button(self.footer, text="Details", command=self.open_details).pack(side="right")
         status.pack(side="left", padx=(8, 0))
 
         root.update_idletasks()
@@ -192,7 +204,10 @@ class QuotaWidget:
         card.pack(fill="x", pady=(0, 8))
         heading = tk.Frame(card, bg=SURFACE)
         heading.pack(fill="x")
-        label(heading, title, size=11, color=accent, bold=True).pack(side="left")
+        title_label = label(heading, title, size=11, color=accent, bold=True)
+        title_label.configure(cursor="hand2")
+        title_label.bind("<Button-1>", lambda _event: self.open_details())
+        title_label.pack(side="left")
         source_label = label(heading, source, size=9, color=MUTED)
         source_label.pack(side="right")
         return card, source_label
@@ -206,7 +221,7 @@ class QuotaWidget:
         badge.configure(padx=5)
         remaining = label(row, size=10, bold=True)
         remaining.pack(side="right")
-        bar = tk.Canvas(parent, height=3, bg=TRACK, highlightthickness=0)
+        bar = tk.Canvas(parent, height=5, bg=SURFACE, highlightthickness=0)
         if show_bar:
             bar.pack(fill="x", pady=(3, 0))
         detail = tk.Frame(parent, bg=SURFACE)
@@ -215,7 +230,7 @@ class QuotaWidget:
         usage.pack(side="left")
         reset = label(detail, size=9, color=MUTED)
         reset.pack(side="right")
-        return QuotaRow(caption, remaining, detail, usage, reset, bar, badge)
+        return QuotaRow(caption, remaining, detail, usage, reset, bar, badge, HoverTooltip(bar))
 
     def refresh(self):
         self.refresh_codex()
@@ -302,10 +317,8 @@ class QuotaWidget:
             self.last_checked_at = time.time()
             self.next_refresh = self.root.after(
                 REFRESH_MS if snapshot and snapshot.source == "Live" else 30_000, self.refresh_codex)
-            self.codex_source.configure(text=(
-                {"Live": "Live", "Local": "Codex activity"}[snapshot.source]
-                if snapshot else "Offline"
-            ))
+            self.codex_source.configure(text=codex_source_label(snapshot))
+            self.refresh_details_dialog()
 
         try:
             use_cursor, shared_plan, cursor, quota = self.grok_results.get_nowait()
@@ -318,6 +331,7 @@ class QuotaWidget:
                 self.grok_checked_at = time.time()
                 self.last_checked_at = self.grok_checked_at
                 self.next_grok_refresh = self.root.after(REFRESH_MS, self.refresh_grok)
+                self.refresh_details_dialog()
             else:
                 self.refresh_grok()
 
@@ -326,11 +340,13 @@ class QuotaWidget:
         now = datetime.fromtimestamp(timestamp)
         if self.refreshing and self.snapshot is None:
             self.codex_source.configure(text="Connecting…")
+        self.sync_codex_reset_pill(timestamp)
         self.render_refresh_status(now)
 
         for duration, widgets in self.windows.items():
             window = self.snapshot.limits.get(duration) if self.snapshot else None
-            self.render_window(widgets, window, timestamp, pending=self.refreshing and self.snapshot is None)
+            self.render_window(widgets, window, timestamp, pending=self.refreshing and self.snapshot is None,
+                               duration_minutes=duration)
 
         self.render_grok_cards(now, timestamp)
         self.render_claude(now, timestamp)
@@ -398,7 +414,10 @@ class QuotaWidget:
                 row.caption.configure(text=window.caption)
                 show_quota_row(row)
         for row, window in zip(self.claude_rows, windows):
-            self.render_window(row, window.limit, timestamp)
+            duration = WINDOWS[0] if window.caption == "5-hour" else (
+                WINDOWS[1] if "week" in window.caption.casefold() else None
+            )
+            self.render_window(row, window.limit, timestamp, duration_minutes=duration)
 
     def grok_readings(self):
         cursor = self.cursor_quotas if self.use_cursor_login else None
@@ -415,96 +434,7 @@ class QuotaWidget:
         return (bot, "Dashboard live"), (build, "Dashboard live"), build_other
 
     def check_quota_alerts(self, timestamp):
-        codex = self.snapshot if self.snapshot and timestamp - self.snapshot.timestamp <= ALERT_MAX_AGE else None
-        limits = codex.limits if codex else {}
-        bot = build = build_other = None
-        if timestamp - self.grok_checked_at <= ALERT_MAX_AGE:
-            (bot, _), (build, _), build_other = self.grok_readings()
-
-        bot_pool = "Grok shared pool" if self.shared_grok_plan else "Grok Bot"
-        build_pool = bot_pool if self.shared_grok_plan else "Grok Build"
-        checks = (
-            (self.windows[WINDOWS[0]], limits.get(WINDOWS[0]), "Codex 5-hour",
-             "Codex 5-hour", 2 * 60 * 60, "final two hours", "Final 2 hours"),
-            (self.windows[WINDOWS[1]], limits.get(WINDOWS[1]), "Codex weekly",
-             "Codex weekly", DAY, "final day", "Final 24 hours"),
-            (self.grok_card, bot, "Grok Bot", bot_pool, DAY, "final day", "Final 24 hours"),
-            (self.build_card, build, "Grok Build", build_pool, 2 * DAY, "final two days", "Final 48 hours"),
-            (self.build_other_card, build_other, "Grok Build · Other AI models",
-             "Grok Build · Other AI models", 2 * DAY, "final two days", "Final 48 hours"),
-        )
-        candidates = []
-        ending_pools = set()
-        for row, quota, name, pool, lead, stage, title in checks:
-            due = self.quota_alerts and reset_due(quota, timestamp, lead)
-            if due:
-                if not row.badge.winfo_manager():
-                    row.badge.pack(side="left", after=row.caption, padx=(8, 0))
-                candidates.append((name, pool, quota, stage, title))
-                ending_pools.add(pool)
-            elif row.badge.winfo_manager():
-                row.badge.pack_forget()
-
-        if self.quota_alerts:
-            pools = ((bot_pool, bot),) if self.shared_grok_plan else ((bot_pool, bot), (build_pool, build))
-            for pool, quota in pools:
-                if pool not in ending_pools and halfway_due(quota, timestamp):
-                    candidates.append((pool, pool, quota, "halfway", "Past the weekly midpoint"))
-
-        notices = []
-        for name, pool, quota, stage, title in candidates:
-            key = (pool, int(quota.resets_at // 60), stage)
-            if key in self.shown_notices:
-                continue
-            self.shown_notices.add(key)
-            import sqlite3
-
-            try:
-                if not record_notice(pool, quota.resets_at, stage, timestamp):
-                    continue
-            except (OSError, sqlite3.Error):
-                pass
-            notices.append((name, quota, title))
-        if notices:
-            self.show_pacing_notice(notices, timestamp)
-
-    def show_pacing_notice(self, notices, timestamp):
-        if self.pacing_notice and self.pacing_notice.winfo_exists():
-            self.pacing_notice.destroy()
-        popup = tk.Toplevel(self.root)
-        self.pacing_notice = popup
-        popup.title("Quota reminder")
-        popup.configure(bg=SURFACE)
-        popup.attributes("-topmost", True)
-        popup.resizable(False, False)
-        content = tk.Frame(popup, bg=SURFACE, padx=14, pady=10)
-        content.pack(fill="both", expand=True)
-        for name, quota, title in notices:
-            label(content, f"{name} · {title}", bold=True, color=AMBER).pack(anchor="w", pady=(5, 0))
-            left = 100 - quota.used_percent
-            remaining = countdown(quota.resets_at - timestamp)
-            usage = f"{format_percent(quota.used_percent)} used · {format_percent(left)} left"
-            label(content, f"{usage} · Resets in {remaining}").pack(anchor="w")
-        status = label(content, "Browse GitHub work or copy a project prompt.", size=9, color=MUTED)
-        status.pack(anchor="w", pady=(8, 8))
-        controls = tk.Frame(content, bg=SURFACE)
-        controls.pack(fill="x")
-        ttk.Button(controls, text="Dismiss", command=popup.destroy).pack(side="right")
-
-        def find_work():
-            popup.destroy()
-            self.open_work_picker()
-
-        ttk.Button(controls, text="Find work", command=find_work).pack(side="left", padx=(0, 6))
-        self.make_prompt_menu(controls, status).pack(side="left")
-        if any(name.startswith("Codex") for name, _, _ in notices):
-            ttk.Button(controls, text="Review repo with Codex",
-                       command=self.start_repo_review).pack(side="left", padx=6)
-        popup.bind("<Escape>", lambda event: popup.destroy())
-        popup.update_idletasks()
-        x = max(0, popup.winfo_screenwidth() - popup.winfo_reqwidth() - 34)
-        popup.geometry(f"+{x}+54")
-        self.root.bell()
+        evaluate_quota_alerts(self, timestamp, ALERT_MAX_AGE)
 
     def open_work_picker(self):
         if self.work_dialog and self.work_dialog.winfo_exists():
@@ -595,8 +525,13 @@ class QuotaWidget:
         bot_time = self.times.get("grok")
         bot_reset = scheduled_reset(now, bot_time, weekday=1)
         bot_rule = "Every Tuesday"
+        details = self.cursor_quotas.bot_details if self.use_cursor_login and self.cursor_quotas else None
+        plan = format_plan_name(details.plan_name) if details else None
+        build_label = f"{plan} · {build_source}" if build and plan and build_source == "Dashboard live" else (
+            build_source if build else status
+        )
         self.bot_source.configure(text=bot_source if bot else status)
-        self.build_source.configure(text=build_source if build else status)
+        self.build_source.configure(text=build_label)
         if bot:
             self.render_grok_quota(self.grok_card, bot, timestamp)
         else:
@@ -622,9 +557,9 @@ class QuotaWidget:
         widgets.caption.configure(text=text)
         self.render_window(widgets, quota, timestamp, live_bar_only=True)
 
-    def render_window(self, widgets, window, timestamp, *, pending=False, live_bar_only=False):
+    def render_window(self, widgets, window, timestamp, *, pending=False, live_bar_only=False,
+                      duration_minutes=None):
         remaining, detail, bar = widgets.remaining, widgets.detail, widgets.bar
-        bar.delete("usage")
         expired = window is not None and window.resets_at is not None and window.resets_at <= timestamp
         percent = window.used_percent if window is not None and not expired else None
         if live_bar_only:
@@ -633,20 +568,24 @@ class QuotaWidget:
             elif not bar.winfo_manager():
                 bar.pack(fill="x", pady=(3, 0), before=detail)
         if window is None:
+            draw_quota_bar(bar, None, None, track=TRACK, teal=TEAL, amber=AMBER, tick=TEXT)
+            widgets.tooltip.set_text("")
             remaining.configure(text="—")
             widgets.usage.configure(text="")
             widgets.reset.configure(text="" if pending else "No window reported")
             return
         if expired:
+            draw_quota_bar(bar, None, None, track=TRACK, teal=TEAL, amber=AMBER, tick=TEXT)
+            widgets.tooltip.set_text("")
             remaining.configure(text="—")
             widgets.usage.configure(text="")
             widgets.reset.configure(text="Waiting for next window")
             return
 
-        if percent:
-            color = TEAL if percent < 80 else AMBER
-            bar.create_rectangle(0, 0, bar.winfo_width() * percent / 100, 3,
-                                 width=0, fill=color, tags="usage")
+        starts_at = quota_starts_at(window, duration_minutes=duration_minutes)
+        pace = calculate_pace(percent, starts_at, window.resets_at, timestamp)
+        draw_quota_bar(bar, percent, pace, track=TRACK, teal=TEAL, amber=AMBER, tick=TEXT)
+        widgets.tooltip.set_text(format_pace_summary(percent, pace))
         reset = datetime.fromtimestamp(window.resets_at) if window.resets_at else None
         remaining.configure(text=f"{countdown(window.resets_at - timestamp)} left" if reset else "—")
         widgets.usage.configure(text=f"{format_percent(percent)} used" if percent is not None else "")
@@ -655,8 +594,9 @@ class QuotaWidget:
 
     def render_schedule(self, widgets, rule, reset, reset_time, now, timestamp):
         caption, remaining, bar = widgets.caption, widgets.remaining, widgets.bar
-        bar.delete("usage")
+        bar.delete("all")
         bar.pack_forget()
+        widgets.tooltip.set_text("")
         caption.configure(text=rule)
         widgets.usage.configure(text="")
         if reset_time is None:
@@ -666,6 +606,32 @@ class QuotaWidget:
         else:
             remaining.configure(text=f"{countdown(reset.timestamp() - timestamp)} left")
             widgets.reset.configure(text=reset_label(reset, now))
+
+    def sync_codex_reset_pill(self, timestamp):
+        credits = active_reset_credits(self.snapshot, timestamp)
+        if not credits:
+            if self.codex_reset_pill.winfo_manager():
+                self.codex_reset_pill.pack_forget()
+            self.codex_reset_tooltip.set_text("")
+            return
+        count = len(credits)
+        self.codex_reset_pill.configure(text=f"{count} reset" + ("" if count == 1 else "s"))
+        expiry = f" · Expires {format_cycle_date(credits[0].expires_at)}" if credits[0].expires_at else ""
+        self.codex_reset_tooltip.set_text(f"{credits[0].title}{expiry} · Click for details")
+        if not self.codex_reset_pill.winfo_manager():
+            self.codex_reset_pill.pack(side="left", padx=(8, 0))
+
+    def open_details(self):
+        if self.details_dialog and self.details_dialog.winfo_exists():
+            self.details_dialog.refresh_content()
+            self.details_dialog.deiconify()
+            self.details_dialog.lift()
+            return
+        self.details_dialog = QuotaDetailsDialog(self)
+
+    def refresh_details_dialog(self):
+        if self.details_dialog and self.details_dialog.winfo_exists():
+            self.details_dialog.refresh_content()
 
     def open_settings(self):
         from settings_dialog import open_quota_settings

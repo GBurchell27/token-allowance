@@ -10,9 +10,33 @@ from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from grok_limits import GrokQuota, parse_timestamp
+from quota_pacing import safe_dashboard_url
 
 
 DASHBOARD = "https://api2.cursor.sh/aiserver.v1.DashboardService"
+
+
+@dataclass(frozen=True)
+class BuildPlanDetails:
+    auto_percent: float | None = None
+    total_spend_cents: int | None = None
+    included_spend_cents: int | None = None
+    bonus_spend_cents: int | None = None
+    limit_cents: int | None = None
+    remaining_bonus: bool | None = None
+    bonus_tooltip: str | None = None
+    auto_bucket_models: tuple[str, ...] = ()
+    spend_limit_type: str | None = None
+    spend_limit_used_cents: int | None = None
+    spend_limit_cap_cents: int | None = None
+
+
+@dataclass(frozen=True)
+class BotPlanDetails:
+    plan_name: str | None = None
+    bot_plan_label: str | None = None
+    has_available_usage: bool | None = None
+    dashboard_url: str | None = None
 
 
 @dataclass(frozen=True)
@@ -21,6 +45,8 @@ class CursorQuotas:
     build: GrokQuota | None
     status: str
     build_other: GrokQuota | None = None
+    build_details: BuildPlanDetails | None = None
+    bot_details: BotPlanDetails | None = None
 
 
 class NoRedirects(HTTPRedirectHandler):
@@ -137,6 +163,68 @@ def parse_build_other_usage(data):
     return GrokQuota(percent, reset, period, False, start)
 
 
+def optional_int(value):
+    return value if type(value) is int and value >= 0 else None
+
+
+def optional_str(value):
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def parse_bot_details(data):
+    if not isinstance(data, dict):
+        return None
+    on_demand = data.get("onDemandSettings")
+    on_demand = on_demand if isinstance(on_demand, dict) else {}
+    has_avail = data.get("hasAvailableUsage")
+    details = BotPlanDetails(
+        plan_name=optional_str(data.get("cursorPlanName")),
+        bot_plan_label=optional_str(data.get("grokPlanLabel")),
+        has_available_usage=has_avail if isinstance(has_avail, bool) else None,
+        dashboard_url=safe_dashboard_url(on_demand.get("dashboardUrl")),
+    )
+    if not any((details.plan_name, details.bot_plan_label,
+                details.has_available_usage is not None, details.dashboard_url)):
+        return None
+    return details
+
+
+def parse_build_details(data):
+    if not isinstance(data, dict):
+        return None
+    usage = data.get("planUsage")
+    usage = usage if isinstance(usage, dict) else {}
+    spend = data.get("spendLimitUsage")
+    spend = spend if isinstance(spend, dict) else {}
+    models = data.get("autoBucketModels")
+    model_names = tuple(
+        name.strip() for name in models if isinstance(name, str) and name.strip()
+    ) if isinstance(models, list) else ()
+    rem_bonus = usage.get("remainingBonus")
+    used_cents = optional_int(spend.get("individualUsed"))
+    if used_cents is None:
+        used_cents = optional_int(spend.get("pooledUsed"))
+    cap_cents = optional_int(spend.get("individualLimit"))
+    if cap_cents is None:
+        cap_cents = optional_int(spend.get("pooledLimit"))
+    details = BuildPlanDetails(
+        auto_percent=usage_percent(usage.get("autoPercentUsed")),
+        total_spend_cents=optional_int(usage.get("totalSpend")),
+        included_spend_cents=optional_int(usage.get("includedSpend")),
+        bonus_spend_cents=optional_int(usage.get("bonusSpend")),
+        limit_cents=optional_int(usage.get("limit")),
+        remaining_bonus=rem_bonus if isinstance(rem_bonus, bool) else None,
+        bonus_tooltip=optional_str(usage.get("bonusTooltip")),
+        auto_bucket_models=model_names,
+        spend_limit_type=optional_str(spend.get("limitType")),
+        spend_limit_used_cents=used_cents,
+        spend_limit_cap_cents=cap_cents,
+    )
+    if details == BuildPlanDetails():
+        return None
+    return details
+
+
 def read_dashboard_result(method, token):
     try:
         return read_dashboard(method, token), False
@@ -158,6 +246,8 @@ def fetch_cursor_quotas():
     bot = parse_bot_usage(bot_data) if bot_data is not None else None
     build = parse_build_usage(build_data) if build_data is not None else None
     build_other = parse_build_other_usage(build_data) if build_data is not None else None
+    build_details = parse_build_details(build_data) if build_data is not None else None
+    bot_details = parse_bot_details(bot_data) if bot_data is not None else None
 
     if bot is not None and build is not None:
         status = "Dashboard live"
@@ -165,4 +255,4 @@ def fetch_cursor_quotas():
         status = "Grok Build sign-in rejected"
     else:
         status = "Usage unavailable"
-    return CursorQuotas(bot, build, status, build_other)
+    return CursorQuotas(bot, build, status, build_other, build_details, bot_details)

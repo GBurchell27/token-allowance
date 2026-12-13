@@ -168,6 +168,8 @@ def apply_widget_settings(widget, times, options, repo):
     widget.quota_alerts = options["quota_alerts"].get()
     widget.always_on_top = options["pinned"].get()
     widget.root.attributes("-topmost", widget.always_on_top)
+    if widget.details_dialog and widget.details_dialog.winfo_exists():
+        widget.details_dialog.attributes("-topmost", widget.always_on_top)
     widget.review_repo = repo
     dismiss_alerts(widget)
     if grok_changed:
