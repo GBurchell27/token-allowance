@@ -5,6 +5,7 @@ from datetime import datetime
 from tkinter import ttk
 
 from quota_data import WINDOWS
+from quota_history import calculate_burn_rate, format_burn_estimate, read_cycle_samples
 from quota_pacing import (
     calculate_pace,
     format_cents,
@@ -43,6 +44,23 @@ def draw_quota_bar(bar, percent, pace, *, track, teal, amber, tick):
     if pace is not None:
         tick_x = min(width - 2, max(1, width * pace.elapsed_percent / 100))
         bar.create_rectangle(tick_x - 1, 0, tick_x + 1, 5, width=0, fill=tick, tags="pace")
+
+
+def draw_sparkline(parent, samples, *, color=TEAL):
+    canvas = tk.Canvas(parent, width=56, height=16, bg=SUBSURFACE, highlightthickness=0)
+    if len(samples) < 2:
+        return canvas
+    t0, t1 = samples[0][0], samples[-1][0]
+    span = max(1, t1 - t0)
+    points = []
+    for ts, pct in samples:
+        x = 2 + 52 * (ts - t0) / span
+        y = 14 - 12 * min(100.0, max(0.0, pct)) / 100.0
+        points.extend((x, y))
+    canvas.create_line(*points, fill=color, width=1.5, smooth=False)
+    canvas.create_oval(points[-2] - 1.5, points[-1] - 1.5, points[-2] + 1.5, points[-1] + 1.5,
+                       fill=color, outline="")
+    return canvas
 
 
 def styled_label(parent, text="", *, size=9, color=TEXT, bold=False, bg=SURFACE, wrap=0):
@@ -157,9 +175,34 @@ class QuotaDetailsDialog(tk.Toplevel):
         for child in self.content.winfo_children():
             child.destroy()
         now = time.time()
+        self.render_recommendation_banner(now)
         self.render_build_section(now)
         self.render_bot_section(now)
         self.render_codex_section(now)
+
+    def render_recommendation_banner(self, now):
+        rec = self.meter.current_recommendation(now)
+        if rec is None:
+            return
+        accent = {"Codex": TEAL, "Grok Bot": PURPLE, "Grok Build": BLUE}.get(rec.provider, AMBER)
+        banner = tk.Frame(self.content, bg=SUBSURFACE, padx=12, pady=7)
+        banner.pack(fill="x", pady=(0, 8))
+        top = tk.Frame(banner, bg=SUBSURFACE)
+        top.pack(fill="x")
+        styled_label(top, "USE NEXT", size=8, color=MUTED, bold=True, bg=SUBSURFACE).pack(side="left")
+        styled_label(top, rec.name, size=9, color=accent, bold=True, bg=SUBSURFACE).pack(side="left", padx=(8, 0))
+        styled_label(banner, rec.reason, size=8, color=TEXT, bg=SUBSURFACE).pack(anchor="w", pady=(2, 0))
+
+    def add_burn_row(self, parent, bucket_key, used_percent, resets_at, now, *, accent=TEAL, lookback_hours=72):
+        samples = read_cycle_samples(bucket_key, resets_at)
+        if len(samples) < 2:
+            return
+        burn = calculate_burn_rate(samples, used_percent, resets_at, now, lookback_hours=lookback_hours)
+        text = format_burn_estimate(burn) or f"{len(samples)} snapshots this cycle"
+        row = tk.Frame(parent, bg=SURFACE)
+        row.pack(fill="x", pady=(0, 3))
+        styled_label(row, text, size=8, color=MUTED).pack(side="left")
+        draw_sparkline(row, samples, color=accent).pack(side="right", padx=(10, 0))
 
     def make_section(self, title, accent, right_text=""):
         card = tk.Frame(self.content, bg=SURFACE, padx=12, pady=9)
@@ -242,17 +285,18 @@ class QuotaDetailsDialog(tk.Toplevel):
         resets_at = build.resets_at if build else None
         buckets = []
         if build and build.used_percent is not None:
-            buckets.append(("Monthly total", build.used_percent))
+            buckets.append(("Monthly total", "grok_build", build.used_percent))
         if details and details.auto_percent is not None:
-            buckets.append(("Auto & Grok", details.auto_percent))
+            buckets.append(("Auto & Grok", "grok_build_auto", details.auto_percent))
         if build_other and build_other.used_percent is not None:
-            buckets.append(("Other AI models", build_other.used_percent))
+            buckets.append(("Other AI models", "grok_build_other", build_other.used_percent))
 
-        for name, percent in buckets:
+        for name, key, percent in buckets:
             pace = calculate_pace(percent, starts_at, resets_at, now)
             summary = format_pace_summary(percent, pace) if pace else f"{format_percent_compact(percent)} used"
             color = AMBER if percent >= 80 else TEXT
             self.add_metric_row(card, name, summary, value_color=color)
+            self.add_burn_row(card, key, percent, resets_at, now, accent=BLUE)
 
         if starts_at and resets_at:
             self.add_metric_row(card, "Billing cycle",
@@ -320,6 +364,7 @@ class QuotaDetailsDialog(tk.Toplevel):
         if bot.used_percent is not None:
             summary = format_pace_summary(bot.used_percent, pace) if pace else f"{format_percent_compact(bot.used_percent)} used"
             self.add_metric_row(card, bot.period, summary, value_color=AMBER if bot.used_percent >= 80 else TEXT)
+            self.add_burn_row(card, "grok_bot", bot.used_percent, bot.resets_at, now, accent=PURPLE)
         if details and details.has_available_usage is not None:
             state = "Usage available" if details.has_available_usage else "Allowance exhausted"
             self.add_metric_row(card, "Status", state, value_color=TEAL if details.has_available_usage else AMBER)
@@ -338,7 +383,10 @@ class QuotaDetailsDialog(tk.Toplevel):
             styled_label(card, "No Codex reading available yet.", size=9, color=MUTED).pack(anchor="w")
             return
 
-        for duration, title in ((WINDOWS[0], "5-hour"), (WINDOWS[1], "Weekly")):
+        for duration, title, key, lookback in (
+            (WINDOWS[0], "5-hour", "codex_5h", 2),
+            (WINDOWS[1], "Weekly", "codex_weekly", 72),
+        ):
             limit = snapshot.limits.get(duration)
             if not limit or limit.used_percent is None:
                 continue
@@ -346,6 +394,8 @@ class QuotaDetailsDialog(tk.Toplevel):
             pace = calculate_pace(limit.used_percent, starts_at, limit.resets_at, now)
             summary = format_pace_summary(limit.used_percent, pace) if pace else f"{format_percent_compact(limit.used_percent)} used"
             self.add_metric_row(card, title, summary, value_color=AMBER if limit.used_percent >= 80 else TEXT)
+            self.add_burn_row(card, key, limit.used_percent, limit.resets_at, now,
+                              accent=TEAL, lookback_hours=lookback)
 
         if extras is None:
             return

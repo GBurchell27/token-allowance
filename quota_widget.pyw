@@ -1,3 +1,4 @@
+import os
 import queue
 import shutil
 import sys
@@ -22,7 +23,13 @@ from quota_pacing import (
     format_pace_summary, format_plan_name, quota_starts_at,
 )
 from quota_settings import load_settings, save_settings
+from review_dialog import ReviewCoordinator
+from widget_state import (
+    apply_compact_layout, build_tray_tooltip, drain_tray_actions,
+    initial_window_position, record_widget_history, widget_recommendation,
+)
 from windows_instance import primary_window
+from windows_tray import WindowsTray
 
 
 BACKGROUND = "#11141a"
@@ -58,10 +65,11 @@ def hide_quota_row(widgets):
             part.pack_forget()
 
 
-def show_quota_row(widgets):
+def show_quota_row(widgets, *, compact=False):
     widgets.caption.master.pack(fill="x", pady=(6, 0))
     widgets.bar.pack(fill="x", pady=(3, 0))
-    widgets.detail.pack(fill="x")
+    if not compact:
+        widgets.detail.pack(fill="x", after=widgets.bar)
 
 
 def claude_source_text(status, reading, checking, now):
@@ -104,9 +112,7 @@ class QuotaWidget:
         self.settings_dialog = None
         self.pacing_notice = None
         self.shown_notices = set()
-        self.review_results = queue.Queue()
-        self.active_review = None
-        self.review_dialog = None
+        self.reviewer = ReviewCoordinator(self)
         self.work_dialog = None
         self.details_dialog = None
         self.times, settings = load_settings()
@@ -117,6 +123,12 @@ class QuotaWidget:
         self.use_cursor_login = settings.get("use_cursor_login") is True
         self.quota_alerts = settings.get("quota_alerts", settings.get("weekly_alerts", True)) is True
         self.always_on_top = settings.get("always_on_top", True) is True
+        self.minimize_to_tray = settings.get("minimize_to_tray", os.name == "nt") is True
+        self.compact_mode = settings.get("compact_mode") is True
+        self.save_pos_job = None
+        saved_pos = settings.get("window_pos")
+        self.last_saved_pos = tuple(saved_pos) if isinstance(saved_pos, list) and len(saved_pos) == 2 else None
+        self.tray = WindowsTray(WINDOW_TITLE)
         default_repo = Path(__file__).resolve().parent
         saved_repo = settings.get("review_repo")
         self.review_repo = default_repo if (default_repo / ".git").exists() else None
@@ -128,6 +140,8 @@ class QuotaWidget:
         root.resizable(False, False)
         root.minsize(360, 1)
         root.attributes("-topmost", self.always_on_top)
+        root.protocol("WM_DELETE_WINDOW", self.on_close)
+        root.bind("<Control-q>", lambda _event: self.quit_app())
 
         body = tk.Frame(root, bg=BACKGROUND, padx=14, pady=12)
         body.pack(fill="both", expand=True)
@@ -135,12 +149,20 @@ class QuotaWidget:
         header.pack(fill="x", pady=(0, 10))
         heading = tk.Frame(header, bg=BACKGROUND)
         heading.pack(side="left")
-        label(heading, "Quota resets", size=16, bold=True, bg=BACKGROUND).pack(anchor="w")
+        title_lbl = label(heading, "Quota resets", size=16, bold=True, bg=BACKGROUND)
+        title_lbl.configure(cursor="hand2")
+        title_lbl.bind("<Double-Button-1>", lambda _event: self.toggle_compact_mode())
+        title_lbl.pack(anchor="w")
+        self.header_tooltip = HoverTooltip(title_lbl)
         self.last_sync = label(heading, "Checking usage…", size=9, color=MUTED, bg=BACKGROUND)
         self.last_sync.pack(anchor="w")
         ttk.Style(root).configure("Settings.TButton", font=("Segoe UI Symbol", 12), padding=(6, 1))
         ttk.Button(header, text="⚙", width=3, style="Settings.TButton",
                    command=self.open_settings).pack(side="right", anchor="n")
+        self.compact_button = ttk.Button(header, text="▴", width=3, style="Settings.TButton",
+                                         command=self.toggle_compact_mode)
+        self.compact_button.pack(side="right", anchor="n", padx=(0, 4))
+        HoverTooltip(self.compact_button, "Toggle compact mode (or double-click header)")
         self.refresh_button = ttk.Button(header, text="Refresh", width=10, command=self.refresh)
         self.refresh_button.pack(side="right", anchor="n", padx=(8, 6))
 
@@ -176,9 +198,14 @@ class QuotaWidget:
         ttk.Button(self.footer, text="Details", command=self.open_details).pack(side="right")
         status.pack(side="left", padx=(8, 0))
 
+        if self.compact_mode:
+            apply_compact_layout(self)
         root.update_idletasks()
         width = max(360, root.winfo_reqwidth())
-        root.geometry(f"+{max(0, root.winfo_screenwidth() - width - 34)}+54")
+        height = root.winfo_reqheight()
+        x, y = initial_window_position(settings, width, height, root.winfo_screenwidth(), root.winfo_screenheight())
+        root.geometry(f"+{x}+{y}")
+        root.bind("<Configure>", self.on_configure)
         self.refresh()
         self.tick()
 
@@ -318,6 +345,7 @@ class QuotaWidget:
             self.next_refresh = self.root.after(
                 REFRESH_MS if snapshot and snapshot.source == "Live" else 30_000, self.refresh_codex)
             self.codex_source.configure(text=codex_source_label(snapshot))
+            record_widget_history(self, self.last_checked_at)
             self.refresh_details_dialog()
 
         try:
@@ -331,11 +359,14 @@ class QuotaWidget:
                 self.grok_checked_at = time.time()
                 self.last_checked_at = self.grok_checked_at
                 self.next_grok_refresh = self.root.after(REFRESH_MS, self.refresh_grok)
+                record_widget_history(self, self.grok_checked_at)
                 self.refresh_details_dialog()
             else:
                 self.refresh_grok()
 
         self.take_claude_result()
+        if not drain_tray_actions(self):
+            return
         timestamp = time.time()
         now = datetime.fromtimestamp(timestamp)
         if self.refreshing and self.snapshot is None:
@@ -343,16 +374,19 @@ class QuotaWidget:
         self.sync_codex_reset_pill(timestamp)
         self.render_refresh_status(now)
 
+        self.render_all_cards(now, timestamp)
+        self.update_ambient_summaries(timestamp)
+        self.check_quota_alerts(timestamp)
+        self.show_review_result()
+        self.root.after(500, self.tick)
+
+    def render_all_cards(self, now, timestamp):
         for duration, widgets in self.windows.items():
             window = self.snapshot.limits.get(duration) if self.snapshot else None
             self.render_window(widgets, window, timestamp, pending=self.refreshing and self.snapshot is None,
                                duration_minutes=duration)
-
         self.render_grok_cards(now, timestamp)
         self.render_claude(now, timestamp)
-        self.check_quota_alerts(timestamp)
-        self.show_review_result()
-        self.root.after(500, self.tick)
 
     def take_claude_result(self):
         try:
@@ -364,6 +398,8 @@ class QuotaWidget:
             self.claude_reading = reading
         self.claude_status = reading.status
         self.last_checked_at = time.time()
+        record_widget_history(self, self.last_checked_at)
+        self.refresh_details_dialog()
         delay = REFRESH_MS if reading.windows else CLAUDE_RETRY_MS
         self.next_claude_refresh = self.root.after(delay, self.refresh_claude)
 
@@ -384,7 +420,10 @@ class QuotaWidget:
                 self.claude_card.pack_forget()
             return
         if not self.claude_card.winfo_manager():
-            self.claude_card.pack(fill="x", pady=(0, 8), before=self.footer)
+            kwargs = {"fill": "x", "pady": (0, 8)}
+            if self.footer.winfo_manager():
+                kwargs["before"] = self.footer
+            self.claude_card.pack(**kwargs)
         self.claude_source.configure(text=claude_source_text(
             self.claude_status, reading, self.checking_claude, now))
         windows = reading.windows if has_windows else ()
@@ -412,7 +451,7 @@ class QuotaWidget:
                 hide_quota_row(row)
             for row, window in zip(self.claude_rows, windows):
                 row.caption.configure(text=window.caption)
-                show_quota_row(row)
+                show_quota_row(row, compact=self.compact_mode)
         for row, window in zip(self.claude_rows, windows):
             duration = WINDOWS[0] if window.caption == "5-hour" else (
                 WINDOWS[1] if "week" in window.caption.casefold() else None
@@ -451,72 +490,13 @@ class QuotaWidget:
         self.github_pins = pins
 
     def start_repo_review(self):
-        if self.review_repo is None and self.active_review is None:
-            self.open_settings()
-            return
-        from repo_review import review_repository
-
-        name = self.review_repo.name if self.review_repo else ""
-        self.start_review(
-            f"Codex repo review · {name}", "Reviewing tracked documentation and project setup files…",
-            review_repository, self.review_repo,
-        )
+        self.reviewer.start_repo_review()
 
     def start_review(self, title, loading, review, *args):
-        if self.active_review is not None:
-            if self.review_dialog and self.review_dialog.winfo_exists():
-                self.review_dialog.deiconify()
-                self.review_dialog.lift()
-            else:
-                self.open_review_report(self.active_review, "Codex is still working…")
-            return
-        self.active_review = title
-        if self.pacing_notice and self.pacing_notice.winfo_exists():
-            self.pacing_notice.destroy()
-        self.open_review_report(title, loading)
-        threading.Thread(target=self.fetch_review, args=(title, review, args), daemon=True).start()
-
-    def fetch_review(self, title, review, args):
-        try:
-            text = review(*args)
-        except RuntimeError as error:
-            text = str(error)
-        except (OSError, ValueError):
-            text = "Could not load the review context. Check the selected repo and try again."
-        self.review_results.put((title, text))
-
-    def open_review_report(self, title, text):
-        from tkinter.scrolledtext import ScrolledText
-
-        if self.review_dialog and self.review_dialog.winfo_exists():
-            self.review_dialog.destroy()
-        dialog = tk.Toplevel(self.root)
-        self.review_dialog = dialog
-        dialog.title(title)
-        frame = ttk.Frame(dialog, padding=12)
-        frame.pack(fill="both", expand=True)
-        self.review_text = ScrolledText(frame, wrap="word", width=67, height=19, font=("Segoe UI", 10))
-        self.review_text.pack(fill="both", expand=True)
-        self.set_review_text(text)
-        ttk.Button(frame, text="Close", command=dialog.destroy).pack(anchor="e", pady=(8, 0))
-        dialog.bind("<Escape>", lambda event: dialog.destroy())
-
-    def set_review_text(self, text):
-        self.review_text.configure(state="normal")
-        self.review_text.delete("1.0", "end")
-        self.review_text.insert("1.0", text)
-        self.review_text.configure(state="disabled")
+        self.reviewer.start(title, loading, review, *args)
 
     def show_review_result(self):
-        try:
-            title, text = self.review_results.get_nowait()
-        except queue.Empty:
-            return
-        self.active_review = None
-        if self.review_dialog and self.review_dialog.winfo_exists():
-            self.set_review_text(text)
-        else:
-            self.open_review_report(title, text)
+        self.reviewer.poll_result()
 
     def render_grok_cards(self, now, timestamp):
         (bot, bot_source), (build, build_source), build_other = self.grok_readings()
@@ -566,7 +546,10 @@ class QuotaWidget:
             if percent is None:
                 bar.pack_forget()
             elif not bar.winfo_manager():
-                bar.pack(fill="x", pady=(3, 0), before=detail)
+                kwargs = {"fill": "x", "pady": (3, 0)}
+                if detail.winfo_manager():
+                    kwargs["before"] = detail
+                bar.pack(**kwargs)
         if window is None:
             draw_quota_bar(bar, None, None, track=TRACK, teal=TEAL, amber=AMBER, tick=TEXT)
             widgets.tooltip.set_text("")
@@ -587,7 +570,11 @@ class QuotaWidget:
         draw_quota_bar(bar, percent, pace, track=TRACK, teal=TEAL, amber=AMBER, tick=TEXT)
         widgets.tooltip.set_text(format_pace_summary(percent, pace))
         reset = datetime.fromtimestamp(window.resets_at) if window.resets_at else None
-        remaining.configure(text=f"{countdown(window.resets_at - timestamp)} left" if reset else "—")
+        left_text = countdown(window.resets_at - timestamp) if reset else ""
+        if self.compact_mode and percent is not None:
+            remaining.configure(text=f"{format_percent(percent)} · {left_text}" if left_text else format_percent(percent))
+        else:
+            remaining.configure(text=f"{left_text} left" if left_text else "—")
         widgets.usage.configure(text=f"{format_percent(percent)} used" if percent is not None else "")
         widgets.reset.configure(text=reset_label(reset, datetime.fromtimestamp(timestamp))
                                 if reset else "No reset time reported")
@@ -632,6 +619,66 @@ class QuotaWidget:
     def refresh_details_dialog(self):
         if self.details_dialog and self.details_dialog.winfo_exists():
             self.details_dialog.refresh_content()
+
+    def current_recommendation(self, timestamp):
+        return widget_recommendation(self, timestamp)
+
+    def update_ambient_summaries(self, timestamp):
+        rec = self.current_recommendation(timestamp)
+        tip = f"Use next: {rec.name} ({rec.reason})" if rec else "Double-click to toggle compact mode"
+        self.header_tooltip.set_text(tip)
+        self.tray.update_tooltip(build_tray_tooltip(self))
+
+    def toggle_compact_mode(self):
+        self.compact_mode = not self.compact_mode
+        apply_compact_layout(self)
+        ts = time.time()
+        self.render_all_cards(datetime.fromtimestamp(ts), ts)
+        try:
+            save_settings({"compact_mode": self.compact_mode})
+        except OSError:
+            pass
+
+    def on_configure(self, event):
+        if event.widget is not self.root or self.root.state() != "normal":
+            return
+        if self.save_pos_job is not None:
+            self.root.after_cancel(self.save_pos_job)
+        self.save_pos_job = self.root.after(600, self.save_window_position)
+
+    def save_window_position(self):
+        self.save_pos_job = None
+        if self.root.state() != "normal":
+            return
+        pos = (self.root.winfo_x(), self.root.winfo_y())
+        if pos == self.last_saved_pos:
+            return
+        self.last_saved_pos = pos
+        try:
+            save_settings({"window_pos": [pos[0], pos[1]]})
+        except OSError:
+            pass
+
+    def toggle_window(self):
+        if self.root.state() in ("withdrawn", "iconic"):
+            self.root.deiconify()
+            self.root.lift()
+            self.root.focus_force()
+        else:
+            self.save_window_position()
+            self.root.withdraw()
+
+    def on_close(self):
+        self.save_window_position()
+        if self.minimize_to_tray and self.tray.started:
+            self.root.withdraw()
+            return
+        self.quit_app()
+
+    def quit_app(self):
+        self.save_window_position()
+        self.tray.stop()
+        self.root.destroy()
 
     def open_settings(self):
         from settings_dialog import open_quota_settings

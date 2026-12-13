@@ -55,12 +55,14 @@ def add_setting_toggles(form, widget):
         "use_cursor_login": tk.BooleanVar(value=widget.use_cursor_login),
         "quota_alerts": tk.BooleanVar(value=widget.quota_alerts),
         "pinned": tk.BooleanVar(value=widget.always_on_top),
+        "minimize_to_tray": tk.BooleanVar(value=widget.minimize_to_tray),
     }
     labels = (
         ("shared_plan", "Grok Bot and Grok Build share a weekly plan"),
         ("use_cursor_login", "Read usage with my Grok Build sign-in"),
         ("quota_alerts", "Show quota reminders"),
         ("pinned", "Always on top"),
+        ("minimize_to_tray", "Minimize to system tray on close"),
     )
     for row, (key, text) in enumerate(labels, start=3):
         padding = (8, 0) if row == 3 else 0
@@ -70,9 +72,9 @@ def add_setting_toggles(form, widget):
 
 
 def add_repo_picker(form, dialog, widget):
-    ttk.Label(form, text="Maintenance repo").grid(row=7, column=0, sticky="w", pady=(12, 4))
+    ttk.Label(form, text="Maintenance repo").grid(row=8, column=0, sticky="w", pady=(12, 4))
     repo_field = ttk.Frame(form)
-    repo_field.grid(row=8, columnspan=2, sticky="ew")
+    repo_field.grid(row=9, columnspan=2, sticky="ew")
     repo_path = tk.StringVar(value=str(widget.review_repo) if widget.review_repo else "")
     ttk.Entry(repo_field, textvariable=repo_path).pack(side="left", fill="x", expand=True)
     ttk.Button(repo_field, text="Browse…", command=lambda: browse_repo(dialog, repo_path)).pack(
@@ -90,7 +92,7 @@ def browse_repo(dialog, repo_path):
 
 def add_setting_actions(form, save):
     actions = ttk.Frame(form)
-    actions.grid(row=9, columnspan=2, sticky="ew", pady=(12, 0))
+    actions.grid(row=10, columnspan=2, sticky="ew", pady=(12, 0))
     ttk.Button(actions, text="Review repo", command=lambda: save(True)).pack(side="left")
     ttk.Button(actions, text="Save", command=save).pack(side="right")
 
@@ -145,6 +147,7 @@ def settings_payload(options, repo):
         "use_cursor_login": options["use_cursor_login"].get(),
         "quota_alerts": options["quota_alerts"].get(),
         "always_on_top": options["pinned"].get(),
+        "minimize_to_tray": options["minimize_to_tray"].get(),
         "review_repo": str(repo) if repo else "",
     }
 
@@ -167,6 +170,7 @@ def apply_widget_settings(widget, times, options, repo):
     widget.use_cursor_login = use_cursor
     widget.quota_alerts = options["quota_alerts"].get()
     widget.always_on_top = options["pinned"].get()
+    widget.minimize_to_tray = options["minimize_to_tray"].get()
     widget.root.attributes("-topmost", widget.always_on_top)
     if widget.details_dialog and widget.details_dialog.winfo_exists():
         widget.details_dialog.attributes("-topmost", widget.always_on_top)

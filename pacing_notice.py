@@ -1,21 +1,48 @@
 import sqlite3
 import tkinter as tk
+from dataclasses import dataclass
 from tkinter import ttk
 
 from quota_alerts import DAY, halfway_due, record_notice, reset_due
 from quota_data import WINDOWS
 from quota_format import countdown, format_percent
+from quota_pacing import active_reset_credits
 
 
 SURFACE = "#1b2029"
 TEXT = "#f4f6fb"
 MUTED = "#aab5c5"
 AMBER = "#f4bd82"
+TEAL = "#78dfbe"
+
+
+@dataclass(frozen=True)
+class AlertItem:
+    name: str
+    title: str
+    detail: str
+    is_codex: bool = False
+    accent: str = AMBER
 
 
 def notice_label(parent, text="", *, size=10, color=TEXT, bold=False):
     return tk.Label(parent, text=text, bg=SURFACE, fg=color,
                     font=("Segoe UI", size, "bold" if bold else "normal"))
+
+
+def claude_alert_checks(widget):
+    reading = widget.claude_reading
+    if not reading or not reading.windows:
+        return ()
+    checks = []
+    for row, window in zip(widget.claude_rows, reading.windows):
+        is_five_hour = window.caption == "5-hour"
+        lead = 2 * 60 * 60 if is_five_hour else DAY
+        stage = "final two hours" if is_five_hour else "final day"
+        title = "Final 2 hours" if is_five_hour else "Final 24 hours"
+        label = f"Claude {window.caption}"
+        checks.append((row, window.limit, label, label, lead, stage, title))
+    return tuple(checks)
 
 
 def evaluate_quota_alerts(widget, timestamp, alert_max_age):
@@ -36,7 +63,8 @@ def evaluate_quota_alerts(widget, timestamp, alert_max_age):
         (widget.build_card, build, "Grok Build", build_pool, 2 * DAY, "final two days", "Final 48 hours"),
         (widget.build_other_card, build_other, "Grok Build · Other AI models",
          "Grok Build · Other AI models", 2 * DAY, "final two days", "Final 48 hours"),
-    )
+    ) + claude_alert_checks(widget)
+
     candidates, ending_pools = collect_candidates(widget, checks, timestamp)
     if widget.quota_alerts:
         pools = ((bot_pool, bot),) if widget.shared_grok_plan else ((bot_pool, bot), (build_pool, build))
@@ -44,9 +72,11 @@ def evaluate_quota_alerts(widget, timestamp, alert_max_age):
             if pool not in ending_pools and halfway_due(quota, timestamp):
                 candidates.append((pool, pool, quota, "halfway", "Past the weekly midpoint"))
 
-    notices = filter_new_notices(widget, candidates, timestamp)
-    if notices:
-        show_pacing_notice(widget, notices, timestamp)
+    items = filter_quota_notices(widget, candidates, timestamp)
+    if widget.quota_alerts and codex is not None:
+        items.extend(collect_expiring_credit_notices(widget, codex, timestamp))
+    if items:
+        show_pacing_notice(widget, items)
 
 
 def collect_candidates(widget, checks, timestamp):
@@ -64,23 +94,52 @@ def collect_candidates(widget, checks, timestamp):
     return candidates, ending_pools
 
 
-def filter_new_notices(widget, candidates, timestamp):
-    notices = []
+def claim_notice_once(widget, pool, marker_ts, stage, now):
+    key = (pool, int(marker_ts // 60), stage)
+    if key in widget.shown_notices:
+        return False
+    widget.shown_notices.add(key)
+    try:
+        return record_notice(pool, marker_ts, stage, now)
+    except (OSError, sqlite3.Error):
+        return True
+
+
+def filter_quota_notices(widget, candidates, timestamp):
+    items = []
     for name, pool, quota, stage, title in candidates:
-        key = (pool, int(quota.resets_at // 60), stage)
-        if key in widget.shown_notices:
+        if not claim_notice_once(widget, pool, quota.resets_at, stage, timestamp):
             continue
-        widget.shown_notices.add(key)
-        try:
-            if not record_notice(pool, quota.resets_at, stage, timestamp):
-                continue
-        except (OSError, sqlite3.Error):
-            pass
-        notices.append((name, quota, title))
-    return notices
+        left = 100 - quota.used_percent
+        remaining = countdown(quota.resets_at - timestamp)
+        usage = f"{format_percent(quota.used_percent)} used · {format_percent(left)} left"
+        items.append(AlertItem(
+            name=name, title=title, detail=f"{usage} · Resets in {remaining}",
+            is_codex=name.startswith("Codex"),
+        ))
+    return items
 
 
-def show_pacing_notice(widget, notices, timestamp):
+def collect_expiring_credit_notices(widget, snapshot, timestamp, *, lead=2 * DAY):
+    items = []
+    for credit in active_reset_credits(snapshot, timestamp):
+        if credit.expires_at is None or credit.expires_at - timestamp > lead:
+            continue
+        pool = f"Codex reset credit · {credit.title}"
+        if not claim_notice_once(widget, pool, credit.expires_at, "expiring", timestamp):
+            continue
+        remaining = countdown(credit.expires_at - timestamp)
+        items.append(AlertItem(
+            name="Codex free reset credit",
+            title="Expiring soon",
+            detail=f"{credit.title} · Expires in {remaining}",
+            is_codex=True,
+            accent=TEAL,
+        ))
+    return items
+
+
+def show_pacing_notice(widget, items):
     if widget.pacing_notice and widget.pacing_notice.winfo_exists():
         widget.pacing_notice.destroy()
     popup = tk.Toplevel(widget.root)
@@ -91,12 +150,9 @@ def show_pacing_notice(widget, notices, timestamp):
     popup.resizable(False, False)
     content = tk.Frame(popup, bg=SURFACE, padx=14, pady=10)
     content.pack(fill="both", expand=True)
-    for name, quota, title in notices:
-        notice_label(content, f"{name} · {title}", bold=True, color=AMBER).pack(anchor="w", pady=(5, 0))
-        left = 100 - quota.used_percent
-        remaining = countdown(quota.resets_at - timestamp)
-        usage = f"{format_percent(quota.used_percent)} used · {format_percent(left)} left"
-        notice_label(content, f"{usage} · Resets in {remaining}").pack(anchor="w")
+    for item in items:
+        notice_label(content, f"{item.name} · {item.title}", bold=True, color=item.accent).pack(anchor="w", pady=(5, 0))
+        notice_label(content, item.detail).pack(anchor="w")
     status = notice_label(content, "Browse GitHub work or copy a project prompt.", size=9, color=MUTED)
     status.pack(anchor="w", pady=(8, 8))
     controls = tk.Frame(content, bg=SURFACE)
@@ -109,7 +165,7 @@ def show_pacing_notice(widget, notices, timestamp):
 
     ttk.Button(controls, text="Find work", command=find_work).pack(side="left", padx=(0, 6))
     widget.make_prompt_menu(controls, status).pack(side="left")
-    if any(name.startswith("Codex") for name, _, _ in notices):
+    if any(item.is_codex for item in items):
         ttk.Button(controls, text="Review repo with Codex",
                    command=widget.start_repo_review).pack(side="left", padx=6)
     popup.bind("<Escape>", lambda _event: popup.destroy())

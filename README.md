@@ -1,8 +1,8 @@
 # AI Quota Meter
 
-Double-click **Launch AI Quota Meter.cmd**, or type `aiquota` in the Windows Run box, to open the widget. **Refresh** checks for updates, and the time under **Quota resets** shows the last completed check. Select the gear in the upper-right corner to change **Always on top** or open the repo review. Each progress bar includes a vertical tick mark showing how far through the cycle you are (hover any bar for exact pacing). Select **Details** or any provider title to inspect spend & bonus value, the Auto & Grok bucket and model roster, Codex free reset credits, and a link to your spending dashboard.
+Double-click **Launch AI Quota Meter.cmd**, or type `aiquota` or `myaiquota` in the Windows Run box, to open the widget. **Refresh** checks for updates, and the time under **Quota resets** shows the last completed check. Select `▴`/`▾` (or double-click **Quota resets**) to toggle **Compact mode**, and select the gear in the upper-right corner to change **Always on top**, **Minimize to system tray on close**, or open the repo review. Each progress bar includes a vertical tick mark showing how far through the cycle you are (hover any bar for exact pacing, or hover **Quota resets** for the current **Use next** suggestion). Select **Details** or any provider title to inspect the **Use next** recommendation, recent burn rates and sparklines, spend & bonus value, the Auto & Grok model roster, Codex free reset credits, and a link to your spending dashboard.
 
-Minimize the window to keep the timer and refresh checks running, or close it to quit. Opening the launcher again restores the existing window. On Windows, a shortcut to the launcher in your **Startup** folder (`shell:startup`) opens the widget each time you sign in.
+Closing the window minimizes it to the Windows system tray by default (click the tray icon to show/hide, right-click to refresh, open Details, or quit, or press `Ctrl+Q`). The widget remembers its last window position across launches. On Windows, a shortcut to the launcher in your **Startup** folder (`shell:startup`) opens the widget each time you sign in.
 
 | Quota | What the widget shows |
 | --- | --- |
@@ -29,8 +29,10 @@ The compatible `grok agent stdio` connector can also supply Grok Build monthly d
 | --- | --- |
 | Codex 5-hour | Final 2 hours |
 | Codex weekly | Final 24 hours |
+| Codex free reset credit | Final 48 hours before expiry |
 | Grok Bot weekly | Final 24 hours |
-| Grok Build | Final 48 hours |
+| Grok Build (Monthly & Other AI models) | Final 48 hours |
+| Claude 5-hour / Weekly | Final 2 hours / Final 24 hours |
 
 The widget highlights the row with a **Use soon** badge and gives a ping and a popup once per cutoff and quota window. Reminders use recent provider data. Grok weekly allowances also get a midpoint nudge if usage is below 50%. Turn off **Show quota reminders** in Settings to hide the badges and stop the alerts.
 
@@ -56,16 +58,19 @@ Each click sends Codex a bounded snapshot of tracked documentation, launch scrip
 
 ## Open from the Run box
 
-`aiquota.vbs` starts the meter without a console window. To make `aiquota` work from the Run box and from a terminal, point the command at that script. From this folder:
+`aiquota.vbs` starts the meter without a console window. To make `aiquota` and `myaiquota` work from the Run box and from a terminal, point the commands at that script. From this folder:
 
 ```bat
 mkdir "%USERPROFILE%\.local\bin" 2>nul
 > "%USERPROFILE%\.local\bin\aiquota.cmd" echo @echo off
 >> "%USERPROFILE%\.local\bin\aiquota.cmd" echo wscript //nologo "%CD%\aiquota.vbs"
+> "%USERPROFILE%\.local\bin\myaiquota.cmd" echo @echo off
+>> "%USERPROFILE%\.local\bin\myaiquota.cmd" echo wscript //nologo "%CD%\aiquota.vbs"
 reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\App Paths\aiquota.exe" /ve /d "%CD%\aiquota.vbs" /f
+reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\App Paths\myaiquota.exe" /ve /d "%CD%\aiquota.vbs" /f
 ```
 
-`%USERPROFILE%\.local\bin` needs to be on your user PATH. The App Paths entry is what the Run box uses, so `aiquota` opens this checkout.
+`%USERPROFILE%\.local\bin` needs to be on your user PATH. The App Paths entries are what the Run box uses, so `aiquota` and `myaiquota` open this checkout.
 
 ## Connect Claude Code
 
