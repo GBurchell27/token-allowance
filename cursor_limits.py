@@ -20,6 +20,7 @@ class CursorQuotas:
     bot: GrokQuota | None
     build: GrokQuota | None
     status: str
+    build_other: GrokQuota | None = None
 
 
 class NoRedirects(HTTPRedirectHandler):
@@ -98,20 +99,53 @@ def parse_bot_usage(data):
                      parse_timestamp(data.get("currentPeriodStart")))
 
 
-def parse_build_usage(data):
+def parse_build_period(data):
+    if not isinstance(data, dict):
+        return None
     reset = parse_timestamp(data.get("billingCycleEnd"), milliseconds=True)
-    start = parse_timestamp(data.get("billingCycleStart"), milliseconds=True)
-    usage = data.get("planUsage")
-    percent = usage_percent(usage.get("totalPercentUsed")) if isinstance(usage, dict) else None
     if reset is None:
         return None
+    start = parse_timestamp(data.get("billingCycleStart"), milliseconds=True)
     span_days = (reset - start) / 86400 if start is not None else 0
     period = "Billing cycle"
     if 6.5 <= span_days <= 7.5:
         period = "Weekly"
     elif 27 <= span_days <= 32:
         period = "Monthly"
+    return start, reset, period
+
+
+def parse_build_usage(data):
+    cycle = parse_build_period(data)
+    if cycle is None:
+        return None
+    start, reset, period = cycle
+    usage = data.get("planUsage")
+    percent = usage_percent(usage.get("totalPercentUsed")) if isinstance(usage, dict) else None
     return GrokQuota(percent, reset, period, False, start)
+
+
+def parse_build_other_usage(data):
+    cycle = parse_build_period(data)
+    if cycle is None:
+        return None
+    start, reset, period = cycle
+    usage = data.get("planUsage")
+    percent = usage_percent(usage.get("apiPercentUsed")) if isinstance(usage, dict) else None
+    if percent is None:
+        return None
+    return GrokQuota(percent, reset, period, False, start)
+
+
+def read_dashboard_result(method, token):
+    try:
+        return read_dashboard(method, token), False
+    except HTTPError as error:
+        auth_error = error.code in (401, 403)
+        error.close()
+        return None, auth_error
+    except (URLError, OSError, ValueError):
+        return None, False
 
 
 def fetch_cursor_quotas():
@@ -119,26 +153,16 @@ def fetch_cursor_quotas():
     if token is None:
         return CursorQuotas(None, None, "Sign in to Grok Build")
 
-    readings = []
-    auth_errors = 0
-    for method, parse in (
-        ("GetSandUsageStatus", parse_bot_usage),
-        ("GetCurrentPeriodUsage", parse_build_usage),
-    ):
-        try:
-            quota = parse(read_dashboard(method, token))
-        except HTTPError as error:
-            auth_errors += error.code in (401, 403)
-            error.close()
-            quota = None
-        except (URLError, OSError, ValueError):
-            quota = None
-        readings.append(quota)
-    bot, build = readings
+    bot_data, bot_auth_error = read_dashboard_result("GetSandUsageStatus", token)
+    build_data, build_auth_error = read_dashboard_result("GetCurrentPeriodUsage", token)
+    bot = parse_bot_usage(bot_data) if bot_data is not None else None
+    build = parse_build_usage(build_data) if build_data is not None else None
+    build_other = parse_build_other_usage(build_data) if build_data is not None else None
+
     if bot is not None and build is not None:
         status = "Dashboard live"
-    elif auth_errors == len(readings):
+    elif bot_auth_error and build_auth_error:
         status = "Grok Build sign-in rejected"
     else:
         status = "Usage unavailable"
-    return CursorQuotas(bot, build, status)
+    return CursorQuotas(bot, build, status, build_other)

@@ -191,6 +191,8 @@ class QuotaWidget:
         build, self.build_source = self.make_card(body, "Grok Build", BLUE, "Schedule")
         self.grok_card = self.make_window(grok, "Every Tuesday", show_bar=False)
         self.build_card = self.make_window(build, "22nd of each month", show_bar=False)
+        self.build_other_section = tk.Frame(build, bg=SURFACE)
+        self.build_other_card = self.make_window(self.build_other_section, "Other AI models", show_bar=False)
 
         self.claude_card, self.claude_source = self.make_card(body, "Claude", CLAUDE_ACCENT)
         self.claude_windows = {
@@ -389,21 +391,22 @@ class QuotaWidget:
         cursor = self.cursor_quotas if self.use_cursor_login else None
         bot = cursor.bot if cursor else None
         build = cursor.build if cursor else None
+        build_other = cursor.build_other if cursor else None
         cli = self.grok_quota
         if self.shared_grok_plan:
             if cli and cli.shared_weekly:
-                return (cli, "Shared pool"), (cli, "CLI live")
-            return (bot, "Shared pool"), (bot, "Dashboard live")
+                return (cli, "Shared pool"), (cli, "CLI live"), None
+            return (bot, "Shared pool"), (bot, "Dashboard live"), None
         if (build is None or build.used_percent is None) and cli and cli.period == "Monthly":
-            return (bot, "Dashboard live"), (cli, "CLI live")
-        return (bot, "Dashboard live"), (build, "Dashboard live")
+            return (bot, "Dashboard live"), (cli, "CLI live"), None
+        return (bot, "Dashboard live"), (build, "Dashboard live"), build_other
 
     def check_quota_alerts(self, timestamp):
         codex = self.snapshot if self.snapshot and timestamp - self.snapshot.timestamp <= ALERT_MAX_AGE else None
         limits = codex.limits if codex else {}
-        bot = build = None
+        bot = build = build_other = None
         if timestamp - self.grok_checked_at <= ALERT_MAX_AGE:
-            (bot, _), (build, _) = self.grok_readings()
+            (bot, _), (build, _), build_other = self.grok_readings()
 
         bot_pool = "Grok shared pool" if self.shared_grok_plan else "Grok Bot"
         build_pool = bot_pool if self.shared_grok_plan else "Grok Build"
@@ -414,6 +417,8 @@ class QuotaWidget:
              "Codex weekly", DAY, "final day", "Final 24 hours"),
             (self.grok_card, bot, "Grok Bot", bot_pool, DAY, "final day", "Final 24 hours"),
             (self.build_card, build, "Grok Build", build_pool, 2 * DAY, "final two days", "Final 48 hours"),
+            (self.build_other_card, build_other, "Grok Build · Other AI models",
+             "Grok Build · Other AI models", 2 * DAY, "final two days", "Final 48 hours"),
         )
         candidates = []
         ending_pools = set()
@@ -571,7 +576,7 @@ class QuotaWidget:
             self.open_review_report(title, text)
 
     def render_grok_cards(self, now, timestamp):
-        (bot, bot_source), (build, build_source) = self.grok_readings()
+        (bot, bot_source), (build, build_source), build_other = self.grok_readings()
         status = self.cursor_quotas.status if self.use_cursor_login and self.cursor_quotas else "Schedule"
 
         bot_time = self.times.get("grok")
@@ -592,9 +597,16 @@ class QuotaWidget:
             build_reset = scheduled_reset(now, build_time, monthday=22)
             self.render_schedule(self.build_card, "22nd of each month",
                                  build_reset, build_time, now, timestamp)
+        if build_other:
+            if not self.build_other_section.winfo_manager():
+                self.build_other_section.pack(fill="x")
+            self.render_grok_quota(self.build_other_card, build_other, timestamp, caption="Other AI models")
+        elif self.build_other_section.winfo_manager():
+            self.build_other_section.pack_forget()
 
-    def render_grok_quota(self, widgets, quota, timestamp):
-        widgets.caption.configure(text="Shared weekly" if self.shared_grok_plan else quota.period)
+    def render_grok_quota(self, widgets, quota, timestamp, *, caption=None):
+        text = caption or ("Shared weekly" if self.shared_grok_plan else quota.period)
+        widgets.caption.configure(text=text)
         self.render_window(widgets, quota, timestamp, live_bar_only=True)
 
     def render_window(self, widgets, window, timestamp, *, pending=False, live_bar_only=False):

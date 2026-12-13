@@ -8,7 +8,7 @@ Minimize the window to keep the timer and refresh checks running, or close it to
 | --- | --- |
 | Codex 5-hour and weekly | Usage percentages and reset timestamps from the signed-in Codex App Server, refreshed every five minutes. When the live check is unavailable, the widget checks local Codex activity every 30 seconds. When a timestamp passes, the widget waits for the next reported window. |
 | Grok Bot weekly | Usage and reset time from the signed-in Cursor dashboard when connected. Falls back to the Tuesday schedule. |
-| Grok Build (formerly Cursor) | Usage and reset time from the signed-in Cursor dashboard or a compatible Grok CLI. Falls back to the 22nd on the legacy monthly schedule. |
+| Grok Build (formerly Cursor) | Monthly total and Other AI models usage and reset time from the signed-in Cursor dashboard, or monthly usage from a compatible Grok CLI. Falls back to the 22nd on the legacy monthly schedule. |
 | Claude (optional) | 5-hour and weekly usage and reset times reported by Claude Code for Pro, Max, and Ultra subscriptions. |
 
 Use **Settings** to enter the Grok Bot and Grok Build fallback reset times in your Windows local time. If you leave them blank, the widget shows the reset dates and marks the times as unset. You can check the actual times in Grok Bot's **Settings → Usage & billing** and your Grok dashboard. [Grok Bot usage settings](https://docs.grok.com/grok-bot/settings-and-notifications#usage-and-billing) · [Grok dashboard](https://grok.com/dashboard)
