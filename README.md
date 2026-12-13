@@ -1,6 +1,6 @@
 # AI Quota Meter
 
-Double-click **Launch AI Quota Meter.cmd** to open the widget. **Refresh** checks for updates, and the time under **Quota resets** shows the last completed check. Select the gear in the upper-right corner to change **Always on top** or open the repo review.
+Double-click **Launch AI Quota Meter.cmd**, or type `aiquota` in the Windows Run box, to open the widget. **Refresh** checks for updates, and the time under **Quota resets** shows the last completed check. Select the gear in the upper-right corner to change **Always on top** or open the repo review.
 
 Minimize the window to keep the timer and refresh checks running, or close it to quit. Opening the launcher again restores the existing window. On Windows, a shortcut to the launcher in your **Startup** folder (`shell:startup`) opens the widget each time you sign in.
 
@@ -9,7 +9,7 @@ Minimize the window to keep the timer and refresh checks running, or close it to
 | Codex 5-hour and weekly | Usage percentages and reset timestamps from the signed-in Codex App Server, refreshed every five minutes. When the live check is unavailable, the widget checks local Codex activity every 30 seconds. When a timestamp passes, the widget waits for the next reported window. |
 | Grok Bot weekly | Usage and reset time from the signed-in Cursor dashboard when connected. Falls back to the Tuesday schedule. |
 | Grok Build (formerly Cursor) | Monthly total and Other AI models usage and reset time from the signed-in Cursor dashboard, or monthly usage from a compatible Grok CLI. Falls back to the 22nd on the legacy monthly schedule. |
-| Claude (optional) | 5-hour and weekly usage and reset times reported by Claude Code for Pro, Max, and Ultra subscriptions. |
+| Claude | Usage left and reset time for each window Claude Code reports: the 5-hour session when it is present, the weekly allowance for all models, and a model weekly cap such as Fable when Claude Code reports one. |
 
 Use **Settings** to enter the Grok Bot and Grok Build fallback reset times in your Windows local time. If you leave them blank, the widget shows the reset dates and marks the times as unset. You can check the actual times in Grok Bot's **Settings → Usage & billing** and your Grok dashboard. [Grok Bot usage settings](https://docs.grok.com/grok-bot/settings-and-notifications#usage-and-billing) · [Grok dashboard](https://grok.com/dashboard)
 
@@ -54,22 +54,23 @@ Select **Review repo** in Settings or in a Codex reminder. By default, the launc
 
 Each click sends Codex a bounded snapshot of tracked documentation, launch scripts, manifests, and file paths. Codex returns a short checklist of broken references, outdated setup instructions, and cleanup candidates. The review runs with command execution disabled and keeps the selected repo read-only.
 
+## Open from the Run box
+
+`aiquota.vbs` starts the meter without a console window. To make `aiquota` work from the Run box and from a terminal, point the command at that script. From this folder:
+
+```bat
+mkdir "%USERPROFILE%\.local\bin" 2>nul
+> "%USERPROFILE%\.local\bin\aiquota.cmd" echo @echo off
+>> "%USERPROFILE%\.local\bin\aiquota.cmd" echo wscript //nologo "%CD%\aiquota.vbs"
+reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\App Paths\aiquota.exe" /ve /d "%CD%\aiquota.vbs" /f
+```
+
+`%USERPROFILE%\.local\bin` needs to be on your user PATH. The App Paths entry is what the Run box uses, so `aiquota` opens this checkout.
+
 ## Connect Claude Code
 
-1. Sign in to Claude Code with a Claude Pro, Max, or Ultra subscription. Make sure `python --version` works from your terminal.
-2. Add this `statusLine` entry to `%USERPROFILE%\.claude\settings.json`, or to the settings file under `CLAUDE_CONFIG_DIR` if you use one. Replace the example path with the full path to your copy of `claude_limits.py` and keep the forward slashes. If the file already has other settings, add the entry inside the existing JSON object.
+Sign in to Claude Code with `claude auth login` if `claude auth status` does not already show your subscription. The meter finds `claude` on PATH and, every five minutes, asks Claude Code for `/usage`. That read uses the signed-in subscription, does not save a session, and does not spend tokens.
 
-   ```json
-   {
-     "statusLine": {
-       "type": "command",
-       "command": "python -B 'C:/path/to/token-allowance/claude_limits.py'"
-     }
-   }
-   ```
+The Claude card lists each window in the reply. A row shows the percent used, the time left until that window expires, and the local reset time. Claude Code includes the 5-hour session when that window applies, the weekly allowance for all models, and a separate model weekly cap when the plan has one. If Claude Code is not installed, the card stays hidden.
 
-   If you already have a status line, keep its settings and prepend `python -B 'C:/path/to/token-allowance/claude_limits.py' --passthrough |` to its command. This lets your existing script keep receiving the same Claude Code input.
-
-3. Open or resume a Claude Code session. The Claude card appears after Claude Code reports its first rate-limit snapshot. The widget shows the latest local reading, labels when it was updated, and keeps counting down while Claude Code is closed.
-
-The bridge saves only quota percentages, reset timestamps, and the time it received them in `%LOCALAPPDATA%\AIQuotaMeter\claude-quota.json`. Claude Code supplies the data during normal use and the widget reads the local snapshot. [Claude Code status line reference](https://code.claude.com/docs/en/statusline#rate-limit-usage)
+Keep any status line you already use. You do not need to change it for this read. If a status line runs `claude_limits.py`, the meter still picks up that local snapshot between `/usage` checks. The snapshot stores only percentages, reset timestamps, and the time it was received, in `%LOCALAPPDATA%\AIQuotaMeter\claude-quota.json`. [Claude Code status line reference](https://code.claude.com/docs/en/statusline#rate-limit-usage)
