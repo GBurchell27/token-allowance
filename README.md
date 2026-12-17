@@ -34,7 +34,7 @@ The compatible `grok agent stdio` connector can also supply Grok Build monthly d
 | Grok Bot weekly | Final 24 hours |
 | Grok Build (Monthly & Other AI models) | Final 48 hours |
 | Claude 5-hour / Weekly | Final 2 hours / Final 24 hours |
-| ElevenLabs monthly | Final 48 hours |
+| ElevenLabs expiring credits | Final 7 days & final 48 hours (only when credits will actually be lost at reset) |
 
 The widget highlights the row with a **Use soon** badge and gives a ping and a popup once per cutoff and quota window. Reminders use recent provider data. Grok weekly allowances also get a midpoint nudge if usage is below 50%. Turn off **Show quota reminders** in Settings to hide the badges and stop the alerts.
 
@@ -85,3 +85,5 @@ Keep any status line you already use. You do not need to change it for this read
 ## Connect ElevenLabs
 
 Add `ELEVENLABS_API_KEY=...` to a `.env` file next to the widget (`.env` is git-ignored) or set `ELEVENLABS_API_KEY` in your environment. Every five minutes, the meter queries ElevenLabs' `GET https://api.elevenlabs.io/v1/user/subscription` endpoint (which uses no credits). Scoped API keys need the `user_read` permission. If no key is configured, the ElevenLabs card stays hidden.
+
+Because paid ElevenLabs plans roll over unused credits up to 2× your monthly plan quota (while Free plans and cancelling/downgrading plans forfeit unused credits), the meter only shows an **expiring** warning badge and reminder popup when credits will actually be lost at reset. If you are on a legacy or custom monthly allowance, you can optionally set `ELEVENLABS_MONTHLY_CREDITS=...` in `.env` to pin your exact base monthly quota.

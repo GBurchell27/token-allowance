@@ -2,7 +2,7 @@ import tkinter as tk
 from datetime import datetime
 from typing import NamedTuple
 
-from elevenlabs_limits import format_credit_compact, remaining_credits
+from elevenlabs_limits import forecast_rollover, format_credit_compact, remaining_credits
 from quota_details_dialog import HoverTooltip, draw_quota_bar, format_cycle_date
 from quota_format import countdown, date_label, format_percent, reset_label
 from quota_pacing import (
@@ -92,7 +92,15 @@ def elevenlabs_tooltip_prefix(quota):
     if quota is None or quota.character_count is None or quota.character_limit is None:
         return ""
     left = remaining_credits(quota)
-    return f"{quota.character_count:,} / {quota.character_limit:,} credits ({left:,} left)"
+    base = f"{quota.character_count:,} / {quota.character_limit:,} credits ({left:,} left)"
+    forecast = forecast_rollover(quota)
+    if forecast is None:
+        return base
+    if forecast.credits_at_risk > 0:
+        return f"{base} · {forecast.credits_at_risk:,} will expire at reset ({forecast.reason})"
+    if forecast.max_rollover is not None and left > 0:
+        return f"{base} · All roll over (cap {forecast.max_rollover:,})"
+    return base
 
 
 def render_quota_window(

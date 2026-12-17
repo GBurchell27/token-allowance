@@ -1,8 +1,14 @@
 import sqlite3
 import tkinter as tk
+import webbrowser
 from dataclasses import dataclass
 from tkinter import ttk
 
+from elevenlabs_limits import (
+    DASHBOARD_URL as ELEVENLABS_DASHBOARD_URL,
+    forecast_rollover,
+    format_credit_compact,
+)
 from quota_alerts import DAY, halfway_due, record_notice, reset_due
 from quota_data import WINDOWS
 from quota_format import countdown, format_percent
@@ -22,6 +28,7 @@ class AlertItem:
     title: str
     detail: str
     is_codex: bool = False
+    is_elevenlabs: bool = False
     accent: str = AMBER
 
 
@@ -45,22 +52,58 @@ def claude_alert_checks(widget):
     return tuple(checks)
 
 
-def elevenlabs_alert_checks(widget, timestamp, alert_max_age):
-    reading = getattr(widget, "elevenlabs_reading", None)
+def sync_elevenlabs_expiry_badge(widget, timestamp, alert_max_age):
     row = getattr(widget, "elevenlabs_row", None)
-    if not reading or not reading.quota or row is None:
-        return ()
-    if reading.captured_at is None or timestamp - reading.captured_at > alert_max_age:
-        return ()
-    return ((
-        row,
-        reading.quota,
-        "ElevenLabs",
-        "ElevenLabs",
-        2 * DAY,
-        "final two days",
-        "Final 48 hours",
-    ),)
+    reading = getattr(widget, "elevenlabs_reading", None)
+    quota = reading.quota if reading else None
+    fresh = (
+        quota is not None
+        and reading.captured_at is not None
+        and timestamp - reading.captured_at <= alert_max_age
+        and quota.resets_at is not None
+        and quota.resets_at > timestamp
+    )
+    forecast = forecast_rollover(quota) if fresh else None
+    at_risk = forecast.credits_at_risk if forecast else 0
+    if row is not None and hasattr(row, "badge"):
+        if widget.quota_alerts and at_risk > 0:
+            row.badge.configure(text=f"{format_credit_compact(at_risk)} expiring")
+            if not row.badge.winfo_manager():
+                row.badge.pack(side="left", after=row.caption, padx=(8, 0))
+        elif row.badge.winfo_manager():
+            row.badge.pack_forget()
+    return quota, forecast
+
+
+def collect_elevenlabs_expiry_notices(widget, timestamp, alert_max_age):
+    quota, forecast = sync_elevenlabs_expiry_badge(widget, timestamp, alert_max_age)
+    if not widget.quota_alerts or quota is None or forecast is None or forecast.credits_at_risk <= 0:
+        return []
+    seconds_left = quota.resets_at - timestamp
+    if seconds_left <= 2 * DAY:
+        stage, title = "final two days", "Final 48 hours · Credits expiring"
+    elif seconds_left <= 7 * DAY:
+        stage, title = "expiring week", "Credits will expire at reset"
+    else:
+        return []
+    if not claim_notice_once(widget, "ElevenLabs expiring credits", quota.resets_at, stage, timestamp):
+        return []
+    remaining_time = countdown(seconds_left)
+    if forecast.credits_rolling_over > 0:
+        roll_note = f"{forecast.credits_rolling_over:,} roll over"
+    else:
+        roll_note = forecast.reason
+    detail = (
+        f"{forecast.credits_at_risk:,} credits will be lost on reset"
+        f" ({roll_note}) · Resets in {remaining_time}"
+    )
+    return [AlertItem(
+        name="ElevenLabs",
+        title=title,
+        detail=detail,
+        is_elevenlabs=True,
+        accent=AMBER,
+    )]
 
 
 def evaluate_quota_alerts(widget, timestamp, alert_max_age):
@@ -81,7 +124,7 @@ def evaluate_quota_alerts(widget, timestamp, alert_max_age):
         (widget.build_card, build, "Grok Build", build_pool, 2 * DAY, "final two days", "Final 48 hours"),
         (widget.build_other_card, build_other, "Grok Build · Other AI models",
          "Grok Build · Other AI models", 2 * DAY, "final two days", "Final 48 hours"),
-    ) + claude_alert_checks(widget) + elevenlabs_alert_checks(widget, timestamp, alert_max_age)
+    ) + claude_alert_checks(widget)
 
     candidates, ending_pools = collect_candidates(widget, checks, timestamp)
     if widget.quota_alerts:
@@ -93,6 +136,7 @@ def evaluate_quota_alerts(widget, timestamp, alert_max_age):
     items = filter_quota_notices(widget, candidates, timestamp)
     if widget.quota_alerts and codex is not None:
         items.extend(collect_expiring_credit_notices(widget, codex, timestamp))
+    items.extend(collect_elevenlabs_expiry_notices(widget, timestamp, alert_max_age))
     if items:
         show_pacing_notice(widget, items)
 
@@ -171,21 +215,34 @@ def show_pacing_notice(widget, items):
     for item in items:
         notice_label(content, f"{item.name} · {item.title}", bold=True, color=item.accent).pack(anchor="w", pady=(5, 0))
         notice_label(content, item.detail).pack(anchor="w")
-    status = notice_label(content, "Browse GitHub work or copy a project prompt.", size=9, color=MUTED)
+    only_elevenlabs = all(item.is_elevenlabs for item in items)
+    hint = (
+        "Use your expiring ElevenLabs credits before your billing cycle resets."
+        if only_elevenlabs
+        else "Browse GitHub work or copy a project prompt."
+    )
+    status = notice_label(content, hint, size=9, color=MUTED)
     status.pack(anchor="w", pady=(8, 8))
     controls = tk.Frame(content, bg=SURFACE)
     controls.pack(fill="x")
     ttk.Button(controls, text="Dismiss", command=popup.destroy).pack(side="right")
 
-    def find_work():
-        popup.destroy()
-        widget.open_work_picker()
+    if any(item.is_elevenlabs for item in items):
+        ttk.Button(
+            controls,
+            text="Open ElevenLabs",
+            command=lambda: webbrowser.open(ELEVENLABS_DASHBOARD_URL),
+        ).pack(side="left", padx=(0, 6))
+    if not only_elevenlabs:
+        def find_work():
+            popup.destroy()
+            widget.open_work_picker()
 
-    ttk.Button(controls, text="Find work", command=find_work).pack(side="left", padx=(0, 6))
-    widget.make_prompt_menu(controls, status).pack(side="left")
-    if any(item.is_codex for item in items):
-        ttk.Button(controls, text="Review repo with Codex",
-                   command=widget.start_repo_review).pack(side="left", padx=6)
+        ttk.Button(controls, text="Find work", command=find_work).pack(side="left", padx=(0, 6))
+        widget.make_prompt_menu(controls, status).pack(side="left")
+        if any(item.is_codex for item in items):
+            ttk.Button(controls, text="Review repo with Codex",
+                       command=widget.start_repo_review).pack(side="left", padx=6)
     popup.bind("<Escape>", lambda _event: popup.destroy())
     popup.update_idletasks()
     x = max(0, popup.winfo_screenwidth() - popup.winfo_reqwidth() - 34)

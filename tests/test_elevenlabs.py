@@ -118,25 +118,108 @@ class TestElevenLabsFormattingAndIntegration(unittest.TestCase):
         self.assertEqual(widget_rendering.elevenlabs_usage_text(quota, quota.used_percent), "10.3% · 115.1k left")
         self.assertEqual(
             widget_rendering.elevenlabs_tooltip_prefix(quota),
-            "13,276 / 128,353 credits (115,077 left)",
+            "13,276 / 128,353 credits (115,077 left) · All roll over (cap 242,000)",
         )
 
-    def test_alert_checks_and_tray_tooltip(self):
-        quota = elevenlabs_limits.parse_subscription(SAMPLE_SUBSCRIPTION)
+    def test_rollover_forecast_cases(self):
+        # Active Creator well under 2x rollover cap -> 0 at risk
+        safe_quota = elevenlabs_limits.parse_subscription(SAMPLE_SUBSCRIPTION)
+        safe = elevenlabs_limits.forecast_rollover(safe_quota)
+        self.assertEqual(safe.max_rollover, 242_000)
+        self.assertEqual(safe.credits_at_risk, 0)
+        self.assertEqual(safe.credits_rolling_over, 115_077)
+
+        # Active Creator over 2x rollover cap -> excess at risk
+        overflow_quota = elevenlabs_limits.parse_subscription({
+            **SAMPLE_SUBSCRIPTION,
+            "character_count": 40_000,
+            "character_limit": 340_000,
+        })
+        overflow = elevenlabs_limits.forecast_rollover(overflow_quota)
+        self.assertEqual(overflow.credits_at_risk, 58_000)
+        self.assertEqual(overflow.credits_rolling_over, 242_000)
+        self.assertIn("58,000 will expire at reset", widget_rendering.elevenlabs_tooltip_prefix(overflow_quota))
+
+        # Legacy 100k Creator override -> 200k rollover cap
+        legacy_overflow = elevenlabs_limits.forecast_rollover(overflow_quota, base_credits_override=100_000)
+        self.assertEqual(legacy_overflow.max_rollover, 200_000)
+        self.assertEqual(legacy_overflow.credits_at_risk, 100_000)
+
+        # Free tier -> no rollover, all remaining at risk
+        free_quota = elevenlabs_limits.parse_subscription({
+            **SAMPLE_SUBSCRIPTION,
+            "tier": "free",
+            "character_count": 2_000,
+            "character_limit": 10_000,
+        })
+        free_fc = elevenlabs_limits.forecast_rollover(free_quota)
+        self.assertEqual(free_fc.max_rollover, 0)
+        self.assertEqual(free_fc.credits_at_risk, 8_000)
+
+        # Scheduled downgrade -> all remaining at risk
+        downgrade_quota = elevenlabs_limits.parse_subscription({
+            **SAMPLE_SUBSCRIPTION,
+            "pending_change": {"kind": "change", "next_tier": "starter"},
+        })
+        self.assertEqual(elevenlabs_limits.forecast_rollover(downgrade_quota).credits_at_risk, 115_077)
+
+        # Scheduled cancellation -> all remaining at risk
+        cancel_quota = elevenlabs_limits.parse_subscription({
+            **SAMPLE_SUBSCRIPTION,
+            "pending_change": {"kind": "cancellation"},
+        })
+        self.assertEqual(elevenlabs_limits.forecast_rollover(cancel_quota).credits_at_risk, 115_077)
+
+        # Scheduled upgrade -> credits carry over, 0 at risk
+        upgrade_quota = elevenlabs_limits.parse_subscription({
+            **SAMPLE_SUBSCRIPTION,
+            "pending_change": {"kind": "change", "next_tier": "pro"},
+        })
+        self.assertEqual(elevenlabs_limits.forecast_rollover(upgrade_quota).credits_at_risk, 0)
+
+    def test_expiry_notices_and_tray_tooltip(self):
+        # Safe reading under rollover cap produces no alert and normal tray tooltip
+        safe_quota = elevenlabs_limits.parse_subscription(SAMPLE_SUBSCRIPTION)
         now = 1797800000
-        reading = elevenlabs_limits.ElevenLabsReading(quota, now - 60, "Live")
-        widget = SimpleNamespace(
+        safe_widget = SimpleNamespace(
             snapshot=None,
             grok_readings=lambda: ((None, ""), (None, ""), None),
-            elevenlabs_reading=reading,
-            elevenlabs_row="el_row",
+            elevenlabs_reading=elevenlabs_limits.ElevenLabsReading(safe_quota, now - 60, "Live"),
+            elevenlabs_row=None,
+            quota_alerts=True,
+            shown_notices=set(),
         )
-        checks = pacing_notice.elevenlabs_alert_checks(widget, now, 600)
-        self.assertEqual(len(checks), 1)
-        self.assertEqual(checks[0][2], "ElevenLabs")
-        self.assertEqual(checks[0][4], 2 * quota_alerts.DAY)
-        self.assertEqual(pacing_notice.elevenlabs_alert_checks(widget, now + 1000, 600), ())
-        self.assertIn("11Labs 10.3%", widget_state.build_tray_tooltip(widget))
+        self.assertEqual(pacing_notice.collect_elevenlabs_expiry_notices(safe_widget, now, 600), [])
+        self.assertIn("11Labs 10.3%", widget_state.build_tray_tooltip(safe_widget))
+        self.assertNotIn("expiring", widget_state.build_tray_tooltip(safe_widget))
+
+        # Overflow reading produces expiry alert and expiring tray tooltip
+        overflow_quota = elevenlabs_limits.parse_subscription({
+            **SAMPLE_SUBSCRIPTION,
+            "character_count": 40_000,
+            "character_limit": 340_000,
+        })
+        overflow_widget = SimpleNamespace(
+            snapshot=None,
+            grok_readings=lambda: ((None, ""), (None, ""), None),
+            elevenlabs_reading=elevenlabs_limits.ElevenLabsReading(overflow_quota, now - 60, "Live"),
+            elevenlabs_row=None,
+            quota_alerts=True,
+            shown_notices=set(),
+        )
+        orig_record = pacing_notice.record_notice
+        pacing_notice.record_notice = lambda *args, **kwargs: True
+        try:
+            items = pacing_notice.collect_elevenlabs_expiry_notices(overflow_widget, now, 600)
+            self.assertEqual(len(items), 1)
+            self.assertTrue(items[0].is_elevenlabs)
+            self.assertIn("58,000 credits will be lost on reset", items[0].detail)
+            self.assertIn("Final 48 hours", items[0].title)
+            # Stale reading returns empty
+            self.assertEqual(pacing_notice.collect_elevenlabs_expiry_notices(overflow_widget, now + 1000, 600), [])
+        finally:
+            pacing_notice.record_notice = orig_record
+        self.assertIn("11Labs 11.8% (58k expiring)", widget_state.build_tray_tooltip(overflow_widget))
 
 
 if __name__ == "__main__":

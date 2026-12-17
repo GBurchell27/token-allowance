@@ -4,7 +4,11 @@ import webbrowser
 from datetime import datetime
 from tkinter import ttk
 
-from elevenlabs_limits import DASHBOARD_URL as ELEVENLABS_DASHBOARD_URL, remaining_credits
+from elevenlabs_limits import (
+    DASHBOARD_URL as ELEVENLABS_DASHBOARD_URL,
+    forecast_rollover,
+    remaining_credits,
+)
 from quota_data import WINDOWS
 from quota_history import calculate_burn_rate, format_burn_estimate, read_cycle_samples
 from quota_pacing import (
@@ -439,11 +443,34 @@ class QuotaDetailsDialog(tk.Toplevel):
             styled_label(card, status, size=9, color=MUTED, wrap=390).pack(anchor="w")
             return
         self.render_elevenlabs_credit_grid(card, quota)
+        self.render_elevenlabs_rollover_status(card, quota)
         self.render_elevenlabs_metrics(card, quota, now)
         link = styled_label(card, "Open ElevenLabs subscription ↗", size=9, color=ELEVENLABS_ACCENT, bg=SURFACE)
         link.configure(cursor="hand2")
         link.pack(anchor="w", pady=(6, 0))
         link.bind("<Button-1>", lambda _event: webbrowser.open(ELEVENLABS_DASHBOARD_URL))
+
+    def render_elevenlabs_rollover_status(self, card, quota):
+        forecast = forecast_rollover(quota)
+        if forecast is None:
+            return
+        if forecast.credits_at_risk > 0:
+            box = tk.Frame(card, bg="#382d23", padx=8, pady=6)
+            box.pack(fill="x", pady=(0, 6))
+            headline = f"{forecast.credits_at_risk:,} credits will expire at reset"
+            styled_label(box, headline, size=9, color=AMBER, bold=True, bg="#382d23").pack(anchor="w")
+            if forecast.credits_rolling_over > 0:
+                note = f"{forecast.reason} · {forecast.credits_rolling_over:,} will roll over"
+            else:
+                note = f"{forecast.reason} · No credits will roll over"
+            styled_label(box, note, size=8, color=TEXT, bg="#382d23", wrap=370).pack(anchor="w", pady=(1, 0))
+        elif forecast.max_rollover is not None and forecast.remaining > 0:
+            self.add_metric_row(
+                card,
+                "At reset",
+                f"All {forecast.remaining:,} roll over (cap {forecast.max_rollover:,})",
+                value_color=ELEVENLABS_ACCENT,
+            )
 
     def render_elevenlabs_credit_grid(self, card, quota):
         left = remaining_credits(quota)

@@ -1,5 +1,6 @@
 import sqlite3
 
+from elevenlabs_limits import forecast_rollover, format_credit_compact
 from quota_data import WINDOWS
 from quota_format import format_percent
 from quota_history import record_sample
@@ -115,7 +116,11 @@ def build_tray_tooltip(widget):
         parts.append(text)
     elevenlabs = getattr(widget, "elevenlabs_reading", None)
     if elevenlabs and elevenlabs.quota and elevenlabs.quota.used_percent is not None:
-        parts.append(f"11Labs {format_percent(elevenlabs.quota.used_percent)}")
+        el_text = f"11Labs {format_percent(elevenlabs.quota.used_percent)}"
+        forecast = forecast_rollover(elevenlabs.quota)
+        if forecast and forecast.credits_at_risk > 0:
+            el_text += f" ({format_credit_compact(forecast.credits_at_risk)} expiring)"
+        parts.append(el_text)
     if not parts:
         return "AI Quota Meter"
     return "AI Quota Meter · " + " · ".join(parts)

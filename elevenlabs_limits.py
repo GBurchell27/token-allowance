@@ -11,6 +11,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 ENV_FILE = Path(__file__).with_name(".env")
 ENV_VAR_NAME = "ELEVENLABS_API_KEY"
+BASE_CREDITS_ENV_VAR = "ELEVENLABS_MONTHLY_CREDITS"
 SUBSCRIPTION_URL = "https://api.elevenlabs.io/v1/user/subscription"
 DASHBOARD_URL = "https://elevenlabs.io/app/subscription"
 
@@ -20,6 +21,21 @@ REFRESH_PERIODS = {
     "6_month_period": ("6-month", 6),
     "annual_period": ("Annual", 12),
 }
+
+# Official ElevenLabs self-serve tier monthly credits and rollover multiplier.
+# Paid plans roll over up to 2x monthly quota (3x max balance); Free has no rollover.
+TIER_ROLLOVER_RULES = {
+    "free": (10_000, 0),
+    "starter": (30_000, 2),
+    "creator": (121_000, 2),
+    "pro": (600_000, 2),
+    "independent_publisher": (600_000, 2),
+    "scale": (1_800_000, 2),
+    "growing_business": (1_800_000, 2),
+    "business": (6_000_000, 2),
+}
+
+ENDING_STATUSES = frozenset({"canceled", "cancelled", "free_disabled", "incomplete_expired"})
 
 
 @dataclass(frozen=True)
@@ -37,6 +53,19 @@ class ElevenLabsQuota:
     can_extend_limit: bool | None = None
     overage_amount: str | None = None
     overage_currency: str | None = None
+    cancels_immediately: bool = False
+    pending_change_kind: str | None = None
+    pending_next_tier: str | None = None
+    base_monthly_credits: int | None = None
+
+
+@dataclass(frozen=True)
+class RolloverForecast:
+    remaining: int
+    max_rollover: int | None
+    credits_at_risk: int
+    credits_rolling_over: int
+    reason: str
 
 
 @dataclass(frozen=True)
@@ -98,6 +127,24 @@ def read_elevenlabs_api_key(env_file=ENV_FILE):
     return env_key if is_valid_api_key(env_key) else None
 
 
+def parse_positive_int(raw):
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.replace(",", "").replace("_", "").strip()
+    if not cleaned.isdigit():
+        return None
+    value = int(cleaned)
+    return value if value > 0 else None
+
+
+def read_elevenlabs_base_credits(env_file=ENV_FILE):
+    file_value = read_env_key(env_file, BASE_CREDITS_ENV_VAR)
+    parsed = parse_positive_int(file_value) if file_value is not None else None
+    if parsed is not None:
+        return parsed
+    return parse_positive_int(os.environ.get(BASE_CREDITS_ENV_VAR, ""))
+
+
 def optional_non_negative_int(value):
     return value if type(value) is int and value >= 0 else None
 
@@ -132,7 +179,16 @@ def parse_overage(data):
     return amount, currency
 
 
-def parse_subscription(data):
+def parse_pending_change(data):
+    pending = data.get("pending_change")
+    if not isinstance(pending, dict):
+        return None, None
+    kind = optional_str(pending.get("kind"))
+    next_tier = optional_str(pending.get("next_tier")) or optional_str(pending.get("tier"))
+    return kind, next_tier
+
+
+def parse_subscription(data, *, base_monthly_credits=None):
     if not isinstance(data, dict):
         return None
     count = optional_non_negative_int(data.get("character_count"))
@@ -156,6 +212,7 @@ def parse_subscription(data):
     starts_at = subtract_calendar_months(resets_at, months) if resets_at is not None else None
     can_extend = data.get("can_extend_character_limit")
     overage_amount, overage_currency = parse_overage(data)
+    pending_kind, pending_next_tier = parse_pending_change(data)
 
     return ElevenLabsQuota(
         used_percent=used_percent,
@@ -171,6 +228,10 @@ def parse_subscription(data):
         can_extend_limit=can_extend if isinstance(can_extend, bool) else None,
         overage_amount=overage_amount,
         overage_currency=overage_currency,
+        cancels_immediately=data.get("cancels_immediately") is True,
+        pending_change_kind=pending_kind,
+        pending_next_tier=pending_next_tier,
+        base_monthly_credits=base_monthly_credits,
     )
 
 
@@ -188,6 +249,60 @@ def remaining_credits(quota):
     if quota is None or quota.character_count is None or quota.character_limit is None:
         return None
     return max(0, quota.character_limit - quota.character_count)
+
+
+def is_scheduled_downgrade(current_tier, next_tier):
+    if not next_tier:
+        return False
+    next_rule = TIER_ROLLOVER_RULES.get(next_tier.casefold())
+    if next_rule is None:
+        return False
+    if next_rule[1] == 0:
+        return True
+    current_rule = TIER_ROLLOVER_RULES.get((current_tier or "").casefold())
+    return current_rule is not None and next_rule[0] < current_rule[0]
+
+
+def forfeit_reason(quota):
+    tier_key = (quota.tier or "").casefold()
+    if tier_key == "free":
+        return "Free plan (no rollover)"
+    status_key = (quota.subscription_status or "").casefold()
+    if quota.cancels_immediately or status_key in ENDING_STATUSES:
+        return "Subscription ending"
+    pending_kind = (quota.pending_change_kind or "").casefold()
+    if "cancel" in pending_kind:
+        return "Cancellation scheduled"
+    if is_scheduled_downgrade(quota.tier, quota.pending_next_tier):
+        return "Downgrade scheduled"
+    return ""
+
+
+def forecast_rollover(quota, *, base_credits_override=None):
+    remaining = remaining_credits(quota)
+    if remaining is None:
+        return None
+    reason = forfeit_reason(quota)
+    if reason:
+        return RolloverForecast(remaining, 0, remaining, 0, reason if remaining > 0 else "")
+
+    tier_rule = TIER_ROLLOVER_RULES.get((quota.tier or "").casefold())
+    override = base_credits_override if base_credits_override is not None else quota.base_monthly_credits
+    if override is not None and override > 0:
+        multiplier = tier_rule[1] if tier_rule is not None else 2
+        base = override
+    elif tier_rule is not None:
+        base, multiplier = tier_rule
+        if quota.character_limit and quota.character_limit < base:
+            base = quota.character_limit
+    else:
+        return RolloverForecast(remaining, None, 0, remaining, "")
+
+    max_rollover = base * multiplier
+    at_risk = max(0, remaining - max_rollover)
+    rolling_over = remaining - at_risk
+    risk_reason = f"Over {multiplier}× rollover cap" if at_risk > 0 else ""
+    return RolloverForecast(remaining, max_rollover, at_risk, rolling_over, risk_reason)
 
 
 def http_error_status(error):
@@ -228,7 +343,8 @@ def fetch_elevenlabs_reading(env_file=ENV_FILE):
     except (URLError, OSError, ValueError):
         return ElevenLabsReading(None, None, "Usage unavailable")
 
-    quota = parse_subscription(payload)
+    base_credits = read_elevenlabs_base_credits(env_file)
+    quota = parse_subscription(payload, base_monthly_credits=base_credits)
     if quota is None:
         return ElevenLabsReading(None, time.time(), "No quota reported")
     return ElevenLabsReading(quota, time.time(), "Live")
