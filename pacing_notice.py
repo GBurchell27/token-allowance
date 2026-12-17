@@ -45,6 +45,24 @@ def claude_alert_checks(widget):
     return tuple(checks)
 
 
+def elevenlabs_alert_checks(widget, timestamp, alert_max_age):
+    reading = getattr(widget, "elevenlabs_reading", None)
+    row = getattr(widget, "elevenlabs_row", None)
+    if not reading or not reading.quota or row is None:
+        return ()
+    if reading.captured_at is None or timestamp - reading.captured_at > alert_max_age:
+        return ()
+    return ((
+        row,
+        reading.quota,
+        "ElevenLabs",
+        "ElevenLabs",
+        2 * DAY,
+        "final two days",
+        "Final 48 hours",
+    ),)
+
+
 def evaluate_quota_alerts(widget, timestamp, alert_max_age):
     codex = widget.snapshot if widget.snapshot and timestamp - widget.snapshot.timestamp <= alert_max_age else None
     limits = codex.limits if codex else {}
@@ -63,7 +81,7 @@ def evaluate_quota_alerts(widget, timestamp, alert_max_age):
         (widget.build_card, build, "Grok Build", build_pool, 2 * DAY, "final two days", "Final 48 hours"),
         (widget.build_other_card, build_other, "Grok Build · Other AI models",
          "Grok Build · Other AI models", 2 * DAY, "final two days", "Final 48 hours"),
-    ) + claude_alert_checks(widget)
+    ) + claude_alert_checks(widget) + elevenlabs_alert_checks(widget, timestamp, alert_max_age)
 
     candidates, ending_pools = collect_candidates(widget, checks, timestamp)
     if widget.quota_alerts:

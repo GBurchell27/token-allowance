@@ -13,6 +13,7 @@ def record_widget_history(widget, now):
         record_codex_history(widget.snapshot, now)
         record_grok_history(widget, now)
         record_claude_history(widget.claude_reading, now)
+        record_elevenlabs_history(getattr(widget, "elevenlabs_reading", None), now)
     except (OSError, sqlite3.Error):
         pass
 
@@ -48,6 +49,12 @@ def record_claude_history(reading, now):
         if limit and limit.used_percent is not None and limit.resets_at:
             key = "claude_" + window.caption.casefold().replace(" ", "_")
             record_sample(key, limit.resets_at, limit.used_percent, now)
+
+
+def record_elevenlabs_history(reading, now):
+    quota = reading.quota if reading else None
+    if quota and quota.used_percent is not None and quota.resets_at:
+        record_sample("elevenlabs_monthly", quota.resets_at, quota.used_percent, now)
 
 
 def collect_candidates(widget):
@@ -106,6 +113,9 @@ def build_tray_tooltip(widget):
         if build_other and build_other.used_percent is not None:
             text += f" / Other {format_percent(build_other.used_percent)}"
         parts.append(text)
+    elevenlabs = getattr(widget, "elevenlabs_reading", None)
+    if elevenlabs and elevenlabs.quota and elevenlabs.quota.used_percent is not None:
+        parts.append(f"11Labs {format_percent(elevenlabs.quota.used_percent)}")
     if not parts:
         return "AI Quota Meter"
     return "AI Quota Meter · " + " · ".join(parts)
@@ -133,6 +143,9 @@ def apply_compact_layout(widget):
 
     rows = list(widget.windows.values()) + [widget.grok_card, widget.build_card, widget.build_other_card]
     rows.extend(row for row in widget.claude_rows if row.caption.master.winfo_manager())
+    elevenlabs_row = getattr(widget, "elevenlabs_row", None)
+    if elevenlabs_row is not None and elevenlabs_row.caption.master.winfo_manager():
+        rows.append(elevenlabs_row)
     for row in rows:
         if compact:
             row.detail.pack_forget()

@@ -4,6 +4,7 @@ import webbrowser
 from datetime import datetime
 from tkinter import ttk
 
+from elevenlabs_limits import DASHBOARD_URL as ELEVENLABS_DASHBOARD_URL, remaining_credits
 from quota_data import WINDOWS
 from quota_history import calculate_burn_rate, format_burn_estimate, read_cycle_samples
 from quota_pacing import (
@@ -25,6 +26,7 @@ TEAL = "#78dfbe"
 PURPLE = "#c5b4fc"
 BLUE = "#9dcaff"
 AMBER = "#f4bd82"
+ELEVENLABS_ACCENT = "#a6e3a1"
 
 
 def format_cycle_date(timestamp):
@@ -179,6 +181,7 @@ class QuotaDetailsDialog(tk.Toplevel):
         self.render_build_section(now)
         self.render_bot_section(now)
         self.render_codex_section(now)
+        self.render_elevenlabs_section(now)
 
     def render_recommendation_banner(self, now):
         rec = self.meter.current_recommendation(now)
@@ -422,3 +425,63 @@ class QuotaDetailsDialog(tk.Toplevel):
             styled_label(box, f"{credit.title}{expiry}", size=8, color=TEXT, bg=SUBSURFACE, wrap=370).pack(anchor="w")
             if credit.description:
                 styled_label(box, credit.description, size=8, color=MUTED, bg=SUBSURFACE, wrap=370).pack(anchor="w")
+
+    def render_elevenlabs_section(self, now):
+        reading = getattr(self.meter, "elevenlabs_reading", None)
+        configured = getattr(self.meter, "elevenlabs_configured", False)
+        quota = reading.quota if reading else None
+        if not configured and quota is None:
+            return
+        tier = format_plan_name(quota.tier) if quota else None
+        card = self.make_section("ElevenLabs", ELEVENLABS_ACCENT, tier or "")
+        if quota is None:
+            status = getattr(self.meter, "elevenlabs_status", "") or "No ElevenLabs reading available yet."
+            styled_label(card, status, size=9, color=MUTED, wrap=390).pack(anchor="w")
+            return
+        self.render_elevenlabs_credit_grid(card, quota)
+        self.render_elevenlabs_metrics(card, quota, now)
+        link = styled_label(card, "Open ElevenLabs subscription ↗", size=9, color=ELEVENLABS_ACCENT, bg=SURFACE)
+        link.configure(cursor="hand2")
+        link.pack(anchor="w", pady=(6, 0))
+        link.bind("<Button-1>", lambda _event: webbrowser.open(ELEVENLABS_DASHBOARD_URL))
+
+    def render_elevenlabs_credit_grid(self, card, quota):
+        left = remaining_credits(quota)
+        stats = []
+        if left is not None:
+            stats.append(("Remaining", f"{left:,}", ELEVENLABS_ACCENT if left > 0 else AMBER))
+        if quota.character_count is not None:
+            stats.append(("Used", f"{quota.character_count:,}", TEXT))
+        if quota.character_limit is not None:
+            stats.append((f"{quota.period} limit", f"{quota.character_limit:,}", TEXT))
+        if not stats:
+            return
+        grid = tk.Frame(card, bg=SUBSURFACE, padx=8, pady=6)
+        grid.pack(fill="x", pady=(2, 6))
+        for col, (caption, value, color) in enumerate(stats):
+            grid.columnconfigure(col, weight=1)
+            cell = tk.Frame(grid, bg=SUBSURFACE)
+            cell.grid(row=0, column=col, sticky="w", padx=(0 if col == 0 else 10, 0))
+            styled_label(cell, caption, size=8, color=MUTED, bg=SUBSURFACE).pack(anchor="w")
+            styled_label(cell, value, size=10, color=color, bold=True, bg=SUBSURFACE).pack(anchor="w")
+
+    def render_elevenlabs_metrics(self, card, quota, now):
+        if quota.used_percent is not None:
+            pace = calculate_pace(quota.used_percent, quota.starts_at, quota.resets_at, now)
+            summary = format_pace_summary(quota.used_percent, pace) if pace else f"{format_percent_compact(quota.used_percent)} used"
+            color = AMBER if quota.used_percent >= 80 else TEXT
+            self.add_metric_row(card, quota.period, summary, value_color=color)
+            self.add_burn_row(card, "elevenlabs_monthly", quota.used_percent, quota.resets_at, now, accent=ELEVENLABS_ACCENT)
+        if quota.starts_at and quota.resets_at:
+            self.add_metric_row(card, "Billing cycle",
+                                f"{format_cycle_date(quota.starts_at)} → {format_cycle_date(quota.resets_at)}",
+                                value_color=MUTED)
+        if quota.voice_slots_used is not None and quota.voice_limit is not None:
+            self.add_metric_row(card, "Voice slots", f"{quota.voice_slots_used} / {quota.voice_limit}", value_color=MUTED)
+        if quota.overage_amount and quota.overage_amount not in ("0", "0.0", "0.00"):
+            currency = (quota.overage_currency or "").upper()
+            overage = f"{quota.overage_amount} {currency}".strip()
+            self.add_metric_row(card, "Current overage", overage, value_color=AMBER)
+        if quota.subscription_status and quota.subscription_status.casefold() != "active":
+            self.add_metric_row(card, "Status", format_plan_name(quota.subscription_status) or quota.subscription_status,
+                                value_color=AMBER)

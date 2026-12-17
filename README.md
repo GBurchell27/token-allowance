@@ -10,6 +10,7 @@ Closing the window minimizes it to the Windows system tray by default (click the
 | Grok Bot weekly | Usage and reset time from the signed-in Cursor dashboard when connected. Falls back to the Tuesday schedule. |
 | Grok Build (formerly Cursor) | Monthly total and Other AI models usage and reset time from the signed-in Cursor dashboard, or monthly usage from a compatible Grok CLI. Falls back to the 22nd on the legacy monthly schedule. |
 | Claude | Usage left and reset time for each window Claude Code reports: the 5-hour session when it is present, the weekly allowance for all models, and a model weekly cap such as Fable when Claude Code reports one. |
+| ElevenLabs | Monthly character/credit allowance, remaining credits, percentage used, pacing, and reset time from `GET /v1/user/subscription` using `ELEVENLABS_API_KEY` from `.env` or your environment. |
 
 Use **Settings** to enter the Grok Bot and Grok Build fallback reset times in your Windows local time. If you leave them blank, the widget shows the reset dates and marks the times as unset. You can check the actual times in Grok Bot's **Settings → Usage & billing** and your Grok dashboard. [Grok Bot usage settings](https://docs.grok.com/grok-bot/settings-and-notifications#usage-and-billing) · [Grok dashboard](https://grok.com/dashboard)
 
@@ -33,6 +34,7 @@ The compatible `grok agent stdio` connector can also supply Grok Build monthly d
 | Grok Bot weekly | Final 24 hours |
 | Grok Build (Monthly & Other AI models) | Final 48 hours |
 | Claude 5-hour / Weekly | Final 2 hours / Final 24 hours |
+| ElevenLabs monthly | Final 48 hours |
 
 The widget highlights the row with a **Use soon** badge and gives a ping and a popup once per cutoff and quota window. Reminders use recent provider data. Grok weekly allowances also get a midpoint nudge if usage is below 50%. Turn off **Show quota reminders** in Settings to hide the badges and stop the alerts.
 
@@ -79,3 +81,7 @@ Sign in to Claude Code with `claude auth login` if `claude auth status` does not
 The Claude card lists each window in the reply. A row shows the percent used, the time left until that window expires, and the local reset time. Claude Code includes the 5-hour session when that window applies, the weekly allowance for all models, and a separate model weekly cap when the plan has one. If Claude Code is not installed, the card stays hidden.
 
 Keep any status line you already use. You do not need to change it for this read. If a status line runs `claude_limits.py`, the meter still picks up that local snapshot between `/usage` checks. The snapshot stores only percentages, reset timestamps, and the time it was received, in `%LOCALAPPDATA%\AIQuotaMeter\claude-quota.json`. [Claude Code status line reference](https://code.claude.com/docs/en/statusline#rate-limit-usage)
+
+## Connect ElevenLabs
+
+Add `ELEVENLABS_API_KEY=...` to a `.env` file next to the widget (`.env` is git-ignored) or set `ELEVENLABS_API_KEY` in your environment. Every five minutes, the meter queries ElevenLabs' `GET https://api.elevenlabs.io/v1/user/subscription` endpoint (which uses no credits). Scoped API keys need the `user_read` permission. If no key is configured, the ElevenLabs card stays hidden.
